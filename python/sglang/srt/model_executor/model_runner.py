@@ -2994,12 +2994,18 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 forward_batch,
             ) as recorder_outputs,
         ):
+            from sglang.srt.lora.mem_pool import nvtx_range_pop, nvtx_range_push_color
+
+            nvtx_range_push_color(
+                f"sglang.forward:{forward_batch.forward_mode.name}", 0xFF00BCD4
+            )  # cyan
             output = self._forward_raw(
                 forward_batch,
                 pp_proxy_tensors,
                 reinit_attn_backend,
                 split_forward_count,
             )
+            nvtx_range_pop()
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(
                     output,
