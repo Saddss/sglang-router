@@ -107,7 +107,8 @@ PER_COMMIT_SUITES = {
         "stage-b-test-1-gpu-xpu",
     ],
     HWBackend.MLU: [
-        "pr-test-mlu",
+        "pr-test-1-mlu",
+        "pr-test-2-mlu",
     ],
 }
 
