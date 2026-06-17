@@ -31,6 +31,10 @@ from sglang.srt.layers.quantization.fp8_kernel import (  # noqa: E402
 
 _is_hip = is_hip()
 fp8_type_ = torch.float8_e4m3fnuz if _is_hip else torch.float8_e4m3fn
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Test requires CUDA"
+)
+
 
 BASE_FLAGS = [
     dict(

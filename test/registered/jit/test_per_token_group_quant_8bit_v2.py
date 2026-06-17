@@ -28,6 +28,9 @@ from sglang.srt.layers.quantization.fp8_kernel import (  # noqa: E402
     fp8_min,
     sglang_per_token_group_quant_fp8,
 )
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Test requires CUDA"
+)
 
 G = 128
 
