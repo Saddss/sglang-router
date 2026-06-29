@@ -1,12 +1,8 @@
 from __future__ import annotations
 
 import logging
-import sys
 import threading
 import time
-from array import array
-from collections import defaultdict
-from functools import partial
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Iterator, NamedTuple, Optional, TypeVar
 
@@ -37,23 +33,26 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
+
+# UnifiedTreeNode / UnifiedLRUList / COMPONENT_REGISTRY live on the tree core;
+# re-exported here because other modules and tests import them from this module.
+from sglang.srt.mem_cache.unified_cache.radix_tree_core import (  # noqa: F401
+    COMPONENT_REGISTRY,
+    RadixTreeCore,
+    UnifiedLRUList,
+    UnifiedTreeNode,
+)
 from sglang.srt.mem_cache.unified_cache_components import (
-    _NUM_COMPONENT_TYPES,
     BASE_COMPONENT_TYPE,
     CacheTransferPhase,
-    ComponentData,
     ComponentType,
     EvictLayer,
-    FullComponent,
     LRURefreshPhase,
-    MambaComponent,
-    SWAComponent,
     TreeComponent,
     get_and_increase_time_counter,
 )
 from sglang.srt.mem_cache.utils import (
     compute_node_hash_values,
-    get_eviction_strategy,
     split_node_hash_value,
 )
 from sglang.srt.observability.metrics_collector import (
@@ -74,203 +73,6 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 
-
-class UnifiedTreeNode:
-    counter = 0
-
-    def __init__(self, tree_components: tuple[ComponentType, ...], priority: int = 0):
-        self.children = defaultdict(partial(UnifiedTreeNode, tree_components))
-        self.parent: UnifiedTreeNode | None = None
-        self.key: Optional[RadixKey] = None
-        self.tree_components = tree_components
-        # list indexed by ComponentType (int enum 0..N-1)
-        self.component_data: list[ComponentData] = [
-            ComponentData() for _ in range(_NUM_COMPONENT_TYPES)
-        ]
-        self.last_access_time = get_and_increase_time_counter()
-        self.creation_time = get_and_increase_time_counter()
-        self.hash_value = None
-        self.hit_count = 0
-        self.priority = priority
-        self.lru_prev: list[UnifiedTreeNode | None] = [None] * (
-            _NUM_COMPONENT_TYPES * 2
-        )
-        self.lru_next: list[UnifiedTreeNode | None] = [None] * (
-            _NUM_COMPONENT_TYPES * 2
-        )
-        self.id = UnifiedTreeNode.counter
-        UnifiedTreeNode.counter += 1
-        self.write_through_pending_id: Optional[int] = None
-
-    def component(self, component_type: ComponentType) -> ComponentData:
-        return self.component_data[component_type]
-
-    @property
-    def backuped(self) -> bool:
-        """Tree-level: Full KV present on host."""
-        return self.component_data[ComponentType.FULL].host_value is not None
-
-    @property
-    def evicted(self) -> bool:
-        """Tree-level: Full KV not on device (non-root with value=None)."""
-        return (
-            self.parent is not None
-            and self.component_data[ComponentType.FULL].value is None
-        )
-
-    def __lt__(self, other: UnifiedTreeNode):
-        return self.last_access_time < other.last_access_time
-
-    def get_last_hash_value(self) -> Optional[str]:
-        if self.hash_value is None or len(self.hash_value) == 0:
-            return None
-        return self.hash_value[-1]
-
-    def get_prefix_hash_values(self, node: UnifiedTreeNode) -> list[str]:
-        if node is None or node.hash_value is None:
-            return []
-
-        return node.get_prefix_hash_values(node.parent) + node.hash_value
-
-
-class UnifiedLRUList:
-    def __init__(
-        self,
-        component_type: ComponentType,
-        tree_components: tuple[ComponentType, ...],
-        use_host_ptr: bool = False,
-    ):
-        self.component_type = component_type
-        # Pointer slot: host LRU uses offset slots so device/host pointers
-        # never collide on the same node.
-        self._pt: int = component_type + (_NUM_COMPONENT_TYPES if use_host_ptr else 0)
-        self.head = UnifiedTreeNode(tree_components)
-        self.tail = UnifiedTreeNode(tree_components)
-        self.head.lru_next[self._pt] = self.tail
-        self.tail.lru_prev[self._pt] = self.head
-        self.cache: dict[int, UnifiedTreeNode] = {}
-
-    def _add_node_after(self, prev_node: UnifiedTreeNode, new_node: UnifiedTreeNode):
-        pt = self._pt
-        new_node.lru_prev[pt] = prev_node
-        new_node.lru_next[pt] = prev_node.lru_next[pt]
-        prev_node.lru_next[pt].lru_prev[pt] = new_node
-        prev_node.lru_next[pt] = new_node
-
-    def _add_node(self, node: UnifiedTreeNode):
-        self._add_node_after(self.head, node)
-
-    def _remove_node(self, node: UnifiedTreeNode):
-        pt = self._pt
-        node.lru_prev[pt].lru_next[pt] = node.lru_next[pt]
-        node.lru_next[pt].lru_prev[pt] = node.lru_prev[pt]
-        # Clear self pointers to break reference cycles among evicted nodes.
-        node.lru_prev[pt] = None
-        node.lru_next[pt] = None
-
-    def insert_mru(self, node: UnifiedTreeNode):
-        assert node.id not in self.cache
-        self.cache[node.id] = node
-        self._add_node(node)
-
-    def remove_node(self, node: UnifiedTreeNode):
-        assert node.id in self.cache
-        del self.cache[node.id]
-        self._remove_node(node)
-
-    def reset_node_mru(self, node: UnifiedTreeNode):
-        assert node.id in self.cache
-        self._remove_node(node)
-        self._add_node(node)
-
-    def reset_node_and_parents_mru(
-        self,
-        node: UnifiedTreeNode,
-        root_node: UnifiedTreeNode,
-        should_include,
-    ):
-        prev_node = self.head
-        while node != root_node:
-            if should_include(node):
-                assert node.id in self.cache
-                self._remove_node(node)
-                self._add_node_after(prev_node, node)
-                prev_node = node
-            node = node.parent
-
-    def reset_node_and_window_ancestors_mru(
-        self,
-        node: UnifiedTreeNode,
-        root_node: UnifiedTreeNode,
-        window_size: int,
-        should_include,
-    ):
-        prev_node = self.head
-        accumulated = 0
-        while node != root_node and accumulated < window_size:
-            if should_include(node):
-                assert node.id in self.cache
-                self._remove_node(node)
-                self._add_node_after(prev_node, node)
-                prev_node = node
-            accumulated += len(node.key)
-            node = node.parent
-
-    def in_list(self, node: Optional[UnifiedTreeNode]):
-        return node is not None and node.id in self.cache
-
-    def get_prev_no_lock(self, node: UnifiedTreeNode, check_id: bool = True):
-        if check_id:
-            assert node.id in self.cache
-        pt = self._pt
-        ct = self.component_type
-        x = node.lru_prev[pt]
-        while x.component_data[ct].lock_ref > 0:
-            x = x.lru_prev[pt]
-        if x == self.head:
-            return None
-        return x
-
-    def get_prev_leaf_no_lock(self, node: UnifiedTreeNode, check_id: bool = True):
-        if check_id:
-            assert node.id in self.cache
-        pt = self._pt
-        ct = self.component_type
-        x = node.lru_prev[pt]
-        while x.component_data[ct].lock_ref > 0 or len(x.children) > 0:
-            x = x.lru_prev[pt]
-        if x == self.head:
-            return None
-        return x
-
-    def get_prev_no_host_lock(self, node: UnifiedTreeNode, check_id: bool = True):
-        """Host-LRU walker: skip nodes whose component host_lock_ref > 0."""
-        if check_id:
-            assert node.id in self.cache
-        pt = self._pt
-        ct = self.component_type
-        x = node.lru_prev[pt]
-        while x.component_data[ct].host_lock_ref > 0:
-            x = x.lru_prev[pt]
-        if x == self.head:
-            return None
-        return x
-
-    def get_lru_no_lock(self):
-        return self.get_prev_no_lock(self.tail, check_id=False)
-
-    def get_leaf_lru_no_lock(self):
-        return self.get_prev_leaf_no_lock(self.tail, check_id=False)
-
-    def get_lru_no_host_lock(self):
-        return self.get_prev_no_host_lock(self.tail, check_id=False)
-
-
-COMPONENT_REGISTRY: dict[ComponentType, type[TreeComponent]] = {
-    ComponentType.FULL: FullComponent,
-    ComponentType.MAMBA: MambaComponent,
-    ComponentType.SWA: SWAComponent,
-}
 
 logger = logging.getLogger(__name__)
 
@@ -307,20 +109,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         self,
         params: CacheInitParams,
     ):
-        self.req_to_token_pool = params.req_to_token_pool
-        self.token_to_kv_pool_allocator = params.token_to_kv_pool_allocator
-        self.page_size = params.page_size
         self.disable = params.disable
-        self.is_eagle = params.is_eagle
-        self.enable_kv_cache_events = params.enable_kv_cache_events
-        self.kv_event_queue = []
-        self.eviction_policy = params.eviction_policy.lower()
-        self.eviction_strategy = get_eviction_strategy(self.eviction_policy)
-
-        if self.token_to_kv_pool_allocator:
-            self.device = self.token_to_kv_pool_allocator.device
-        else:
-            self.device = torch.device("cpu")
 
         if params.enable_metrics:
             self.init_metrics_collector()
@@ -329,20 +118,20 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         self.storage_metrics_collector: Optional[StorageMetricsCollector] = None
         self.extra_metric_labels = None
 
-        assert params.tree_components is not None
-        self.tree_components = tuple(params.tree_components)
-        component_registry = COMPONENT_REGISTRY
-        if params.component_registry_override:
-            component_registry = {
-                **COMPONENT_REGISTRY,
-                **params.component_registry_override,
-            }
-        self.components: dict[ComponentType, TreeComponent] = {
-            ct: component_registry[ct](self, params) for ct in self.tree_components
-        }
-        self._components_tuple: tuple[TreeComponent, ...] = tuple(
-            self.components.values()
-        )
+        self.req_to_token_pool = params.req_to_token_pool
+        self.token_to_kv_pool_allocator = params.token_to_kv_pool_allocator
+
+        # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
+        # evictable leaves, components). The Controller builds the component
+        # drivers (against itself as their ``self.cache``) and hands them to the tree.
+        # TODO(Jialin): make the TreeCore configurable so an alternative
+        # implementation (e.g. a Rust TreeCore) can be swapped in.
+        self.tree_core = RadixTreeCore(params)
+        # TODO(Jialin): once TreeComponent no longer depends on UnifiedRadixCache
+        # directly, the TreeCore builds its own components -- drop both
+        # _build_components and set_components here.
+        self.tree_core.set_components(self._build_components(params))
+
         self.sidecar_pool_specs: list[SidecarPoolSpec] = []
 
         # Streaming session: embedded StreamingSession with self as inner.
@@ -374,8 +163,28 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         self.prefetch_timeout_per_page = 0.25
         self.hicache_storage_pass_prefix_keys = False
 
+        self.enable_kv_cache_events = params.enable_kv_cache_events
+        self.kv_event_queue = []
+
         self.reset()
         logger.info(f"Init Unified RadixTree with components {self.tree_components}")
+
+    def _build_components(
+        self, params: CacheInitParams
+    ) -> dict[ComponentType, TreeComponent]:
+        """Build the per-component drivers, pointing each at this Controller as
+        its ``self.cache`` so it reads tree state through the proxies below and
+        the two pools natively."""
+        component_registry = COMPONENT_REGISTRY
+        if params.component_registry_override:
+            component_registry = {
+                **COMPONENT_REGISTRY,
+                **params.component_registry_override,
+            }
+        return {
+            ct: component_registry[ct](self, params)
+            for ct in self.tree_core.tree_components
+        }
 
     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
         reduced = False
@@ -395,17 +204,18 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         if not waited and self.tp_world_size > 1:
             torch.distributed.barrier(group=self.tp_group)
 
-    def _drain_async_work(self):
+    def _reap_completed_async_work(self):
         """
-        Block until all outstanding async sends are consumed, then clear.
+        Poll outstanding async work and reap completed ones.
 
-        Called at the start of each event round, so work_list holds the sends
-        accumulated since the last round. This bounds it and applies
-        backpressure when a downstream PP rank lags. Scheduler thread only.
+        Must be called in the scheduler thread.
         """
-        for work in self.work_list:
-            work.wait()
-        self.work_list.clear()
+        count = 0
+        while count < len(self.work_list) and self.work_list[count].is_completed():
+            count += 1
+        if count > 0:
+            logger.debug(f"Reap {count} completed async work")
+            self.work_list = self.work_list[count:]
 
     def _all_reduce(self, data: torch.Tensor, tp_reduce_op: torch.distributed.ReduceOp):
         """
@@ -442,27 +252,10 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
-        self.root_node = UnifiedTreeNode(self.tree_components)
-        self.root_node.priority = -sys.maxsize
-        self.root_node.key = RadixKey(array("q"), None)
-        self.root_node.component_data[BASE_COMPONENT_TYPE].value = []
-        self.root_node.hash_value = []
-        for ct in self.tree_components:
-            self.root_node.component_data[ct].lock_ref = 1
-        self.component_evictable_size_ = {ct: 0 for ct in self.tree_components}
-        self.component_protected_size_ = {ct: 0 for ct in self.tree_components}
+        self.tree_core.reset()
 
-        self.lru_lists = {
-            ct: UnifiedLRUList(ct, self.tree_components) for ct in self.tree_components
-        }
+        # Reset Controller.
         self.session.slots.clear()
-
-        self.evictable_device_leaves: set[UnifiedTreeNode] = set()
-        self.evictable_host_leaves: set[UnifiedTreeNode] = set()
-        self.host_lru_lists = {
-            ct: UnifiedLRUList(ct, self.tree_components, use_host_ptr=True)
-            for ct in self.tree_components
-        }
         self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
         self.ongoing_load_back: dict[int, _OngoingLoadBack] = {}
         self.enable_storage = False
@@ -475,16 +268,6 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             self.cache_controller.mem_pool_host.clear()
             self.enable_storage = self.cache_controller.enable_storage
 
-        self._empty_match_result = MatchResult(
-            device_indices=torch.empty(
-                (0,),
-                dtype=torch.int64,
-                device=self.device,
-            ),
-            last_device_node=self.root_node,
-            last_host_node=self.root_node,
-            best_match_node=self.root_node,
-        )
         self._record_all_cleared_event()
 
     def init_hicache(self, server_args: ServerArgs, params: CacheInitParams) -> None:
@@ -564,12 +347,12 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             return result
 
         key = params.key
-        key, _ = key.maybe_to_bigram_view(self.is_eagle)
+        key, _ = key.maybe_to_bigram_view(self.tree_core.is_eagle)
         if self.disable or len(key) == 0:
-            return self._empty_match_result
+            return self.tree_core._empty_match_result
         key = key.page_aligned(self.page_size)
         if len(key) == 0:
-            return self._empty_match_result
+            return self.tree_core._empty_match_result
 
         (
             value,
@@ -591,7 +374,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         key = params.key
         value = params.value
-        key, value = key.maybe_to_bigram_view(self.is_eagle, value)
+        key, value = key.maybe_to_bigram_view(self.tree_core.is_eagle, value)
         key = key.page_aligned(self.page_size)
         if value is not None:
             value = value[: len(key)]
@@ -607,7 +390,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         start_time = time.perf_counter()
         tracker = {ct: 0 for ct in self.tree_components}
 
-        for component in self._components_tuple:
+        for component in self.tree_core._components_tuple:
             component.drive_eviction(params=params, tracker=tracker)
 
         if (
@@ -630,7 +413,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         if self.disable:
             return IncLockRefResult()
         result = IncLockRefResult()
-        for component in self._components_tuple:
+        for component in self.tree_core._components_tuple:
             result = component.acquire_component_lock(node=node, result=result)
 
         self._update_evictable_leaf_sets(node)
@@ -647,7 +430,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             return result
         if self.disable:
             return DecLockRefResult()
-        for component in self._components_tuple:
+        for component in self.tree_core._components_tuple:
             if skip_swa and component.component_type == ComponentType.SWA:
                 continue
             component.release_component_lock(node=node, params=params)
@@ -674,7 +457,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         # Drop strictly-lower-priority locks (e.g. Mamba) co-located on `node`.
         swa_priority = swa_component.eviction_priority(is_leaf=False)
         dec_params = DecLockRefParams(swa_uuid_for_lock=swa_uuid_for_lock)
-        for comp in self._components_tuple:
+        for comp in self.tree_core._components_tuple:
             if comp.eviction_priority(is_leaf=False) < swa_priority:
                 comp.release_component_lock(node, dec_params)
 
@@ -682,7 +465,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         if self.disable:
             return IncLockRefResult()
         result = IncLockRefResult()
-        for component in self._components_tuple:
+        for component in self.tree_core._components_tuple:
             result = component.acquire_component_lock(
                 node=node, result=result, lock_host=True
             )
@@ -695,7 +478,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
     ) -> DecLockRefResult:
         if self.disable:
             return DecLockRefResult()
-        for component in self._components_tuple:
+        for component in self.tree_core._components_tuple:
             component.release_component_lock(node=node, params=params, lock_host=True)
 
         self._update_evictable_leaf_sets(node)
@@ -712,7 +495,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 req.req_pool_idx, :kv_committed_len
             ]
             self.token_to_kv_pool_allocator.free(kv_indices)
-            for comp in self._components_tuple:
+            for comp in self.tree_core._components_tuple:
                 comp.cleanup_after_caching_req(req, is_finished=True)
             return
 
@@ -732,7 +515,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
             # components prepare insert data + return effective cache_len
             effective_cache_len = len(token_ids)
-            for comp in self._components_tuple:
+            for comp in self.tree_core._components_tuple:
                 cl = comp.prepare_for_caching_req(
                     req=req,
                     insert_params=insert_params,
@@ -750,7 +533,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 kv_indices = kv_indices[:effective_cache_len]
 
             radix_key = RadixKey(
-                token_ids, req.extra_key, is_bigram=self.is_eagle
+                token_ids, req.extra_key, is_bigram=self.tree_core.is_eagle
             ).page_aligned(self.page_size)
             page_aligned_len = len(radix_key)
             values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
@@ -771,7 +554,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         )
 
         # cleanup
-        for comp in self._components_tuple:
+        for comp in self.tree_core._components_tuple:
             comp.cleanup_after_caching_req(
                 req, is_finished=True, insert_result=result, insert_params=insert_params
             )
@@ -800,7 +583,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             priority=getattr(req, "priority", 0) or 0,
         )
         effective_cache_len = len(token_ids)
-        for comp in self._components_tuple:
+        for comp in self.tree_core._components_tuple:
             cl = comp.prepare_for_caching_req(
                 req=req,
                 insert_params=insert_params,
@@ -811,14 +594,14 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 effective_cache_len = min(effective_cache_len, cl)
 
         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
-            for comp in self._components_tuple:
+            for comp in self.tree_core._components_tuple:
                 comp.free_out_of_window_slots(
                     req, effective_cache_len - 1, insert_params
                 )
 
         if effective_cache_len <= 0:
             req.prefix_indices = kv_indices_orig.to(dtype=torch.int64, copy=True)
-            for comp in self._components_tuple:
+            for comp in self.tree_core._components_tuple:
                 comp.cleanup_after_caching_req(
                     req, is_finished=False, insert_params=insert_params
                 )
@@ -829,7 +612,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         radix_key = RadixKey(
             token_ids[:effective_cache_len],
             req.extra_key,
-            is_bigram=self.is_eagle,
+            is_bigram=self.tree_core.is_eagle,
         ).page_aligned(self.page_size)
         page_aligned_len = len(radix_key)
         values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
@@ -872,7 +655,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         req.swa_uuid_for_lock = lock_result.swa_uuid_for_lock
 
         # cleanup
-        for comp in self._components_tuple:
+        for comp in self.tree_core._components_tuple:
             comp.cleanup_after_caching_req(
                 req,
                 is_finished=False,
@@ -898,16 +681,17 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         separate_device_match = self.cache_controller is not None
         if separate_device_match:
             validators = tuple(
-                comp.create_match_validator() for comp in self._components_tuple
+                comp.create_match_validator()
+                for comp in self.tree_core._components_tuple
             )
             device_validators = tuple(
                 comp.create_match_validator(match_device_only=True)
-                for comp in self._components_tuple
+                for comp in self.tree_core._components_tuple
             )
         else:
             validators = tuple(
                 comp.create_match_validator(match_device_only=True)
-                for comp in self._components_tuple
+                for comp in self.tree_core._components_tuple
             )
 
         def _all_valid(validators, node):
@@ -968,7 +752,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         best_match_device_value_len: int,
     ) -> MatchResult:
         node_update = best_match_node
-        for comp in self._components_tuple:
+        for comp in self.tree_core._components_tuple:
             if comp.component_type == BASE_COMPONENT_TYPE:
                 continue  # Full uses last_access_time, not LRU
             comp.refresh_lru(LRURefreshPhase.MATCH_END, node_update, self.root_node)
@@ -992,7 +776,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         if best_match_device_value_len > 0:
             device_indices = torch.cat(value[:best_match_device_value_len])
         else:
-            device_indices = self._empty_match_result.device_indices
+            device_indices = self.tree_core._empty_match_result.device_indices
         result = MatchResult(
             device_indices=device_indices,
             last_device_node=best_match_device_node,
@@ -1001,7 +785,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             host_hit_length=0,
         )
 
-        for component in self._components_tuple:
+        for component in self.tree_core._components_tuple:
             result = component.finalize_match_result(
                 result=result,
                 params=params,
@@ -1028,7 +812,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             child.hash_value, split_len, self.page_size
         )
 
-        for component in self._components_tuple:
+        for component in self.tree_core._components_tuple:
             component.redistribute_on_node_split(new_parent=new_node, child=child)
         new_node.parent.children[key.child_key(self.page_size)] = new_node
 
@@ -1050,7 +834,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
     def _touch_node(self, node: UnifiedTreeNode):
         node.last_access_time = get_and_increase_time_counter()
         if node != self.root_node:
-            for comp in self._components_tuple:
+            for comp in self.tree_core._components_tuple:
                 if comp.component_type == BASE_COMPONENT_TYPE:
                     continue
                 comp.refresh_lru(LRURefreshPhase.WALKDOWN, node, self.root_node)
@@ -1122,7 +906,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 # FULL was restored from the request's fresh KV. Aux
                 # components (e.g. SWA) may still hold tombstones and need
                 # to rebuild their value from the same slice.
-                for component in self._components_tuple:
+                for component in self.tree_core._components_tuple:
                     if component.component_type == BASE_COMPONENT_TYPE:
                         continue
                     component.recover_after_unevict(
@@ -1135,7 +919,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 value_slice = value[:prefix_len]
                 consumed_from = prefix_len
                 # Let each component claim ownership of overlapping KV slots
-                for component in self._components_tuple:
+                for component in self.tree_core._components_tuple:
                     comp_consumed_from = component.update_component_on_insert_overlap(
                         node=node,
                         prefix_len=prefix_len,
@@ -1159,11 +943,21 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 child_key = key.child_key(self.page_size)
 
         is_new_leaf = False
-        # Create new leaf for remaining suffix. A leaf survives on its Full
-        # value alone; auxiliary components (SWA, Mamba) may legitimately hold
-        # only a tombstone for this span (e.g. the whole leaf is outside the SWA
-        # window). Materialize it anyway so the Full KV stays cacheable.
+        # Create new leaf for remaining suffix
         if len(key):
+            if any(
+                comp.should_skip_leaf_creation(
+                    total_prefix_len=total_prefix_length,
+                    key_len=len(key),
+                    params=params,
+                )
+                for comp in self.tree_core._components_tuple
+            ):
+                # TODO: When leaf creation is skipped, We should release all component
+                # resources here or propagate a flag so that
+                # cleanup_after_caching_req can free them properly.
+                self.token_to_kv_pool_allocator.free(value)
+                return InsertResult(prefix_len=total_prefix_length)
             target_node = self._add_new_node(node, key, value, priority=priority)
             is_new_leaf = True
         else:
@@ -1172,7 +966,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         # Finalize: let each component attach its data to the target node.
         # e.g. Mamba attaches mamba_value to the leaf node
         result = InsertResult(prefix_len=total_prefix_length)
-        for component in self._components_tuple:
+        for component in self.tree_core._components_tuple:
             component.commit_insert_component_data(
                 node=target_node,
                 is_new_leaf=is_new_leaf,
@@ -1181,7 +975,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             )
 
         if target_node is not self.root_node:
-            for component in self._components_tuple:
+            for component in self.tree_core._components_tuple:
                 if component.component_type == BASE_COMPONENT_TYPE:
                     continue
                 component.refresh_lru(
@@ -1261,7 +1055,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         trigger_priority = trigger.eviction_priority(is_leaf)
 
-        for comp in self._components_tuple:
+        for comp in self.tree_core._components_tuple:
             if comp.eviction_priority(is_leaf) <= trigger_priority:
                 if comp is not trigger and comp.node_has_component_data(node, target):
                     cd = node.component_data[comp.component_type]
@@ -1495,7 +1289,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             else:
                 # Write-through: node has no backup, delete entirely.
                 self._record_remove_event(node, medium=StorageMedium.GPU)
-                for comp in self._components_tuple:
+                for comp in self.tree_core._components_tuple:
                     self._evict_component_and_detach_lru(
                         node, comp, target=EvictLayer.ALL, tracker=tracker
                     )
@@ -1516,7 +1310,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         assert self._is_host_leaf(node), f"node {node.id} is not an H-leaf"
 
         self._record_remove_event(node, medium=StorageMedium.CPU)
-        for comp in self._components_tuple:
+        for comp in self.tree_core._components_tuple:
             _, hf = self._evict_component_and_detach_lru(
                 node, comp, target=EvictLayer.ALL, tracker=None
             )
@@ -1544,7 +1338,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         # Build aux transfers, keyed per component.
         comp_xfers: dict[ComponentType, list] = {}
-        for comp in self._components_tuple:
+        for comp in self.tree_core._components_tuple:
             if comp.component_type == BASE_COMPONENT_TYPE:
                 continue
             t = comp.build_hicache_transfers(node, CacheTransferPhase.BACKUP_HOST)
@@ -1671,7 +1465,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         # Build aux transfers, keyed per component.
         comp_xfers: dict[ComponentType, list] = {}
-        for comp in self._components_tuple:
+        for comp in self.tree_core._components_tuple:
             if comp.component_type == BASE_COMPONENT_TYPE:
                 continue
             t = comp.build_hicache_transfers(
@@ -1827,7 +1621,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             prefix_keys = node.get_prefix_hash_values(node.parent)
 
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
-        for comp in self._components_tuple:
+        for comp in self.tree_core._components_tuple:
             if comp.component_type == BASE_COMPONENT_TYPE:
                 continue
             transfers = comp.build_hicache_transfers(
@@ -1875,7 +1669,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         prefetch_key = RadixKey(
             new_input_tokens,
             extra_key=extra_key,
-            is_bigram=self.is_eagle,
+            is_bigram=self.tree_core.is_eagle,
         ).page_aligned(self.page_size)
         prefetch_length = len(prefetch_key)
         if (
@@ -1906,7 +1700,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
         alloc_failed = False
-        for comp in self._components_tuple:
+        for comp in self.tree_core._components_tuple:
             if comp.component_type == BASE_COMPONENT_TYPE:
                 continue
             transfers = comp.build_hicache_transfers(
@@ -2418,7 +2212,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 prefix_chunks.append(value)
                 node = node.parent
             if not prefix_chunks:
-                return self._empty_match_result.device_indices
+                return self.tree_core._empty_match_result.device_indices
             prefix_chunks.reverse()
             return torch.cat(prefix_chunks)
 
@@ -2434,7 +2228,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 new_indices = _collect_new_prefix_indices()
                 if new_indices.numel() == 0:
                     return (
-                        self._empty_match_result.device_indices,
+                        self.tree_core._empty_match_result.device_indices,
                         last_best_match_device_node,
                     )
 
@@ -2446,18 +2240,17 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 return new_indices, best_match_node
 
         return (
-            self._empty_match_result.device_indices,
+            self.tree_core._empty_match_result.device_indices,
             last_best_match_device_node,
         )
 
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
-        # Reap the previous round's PP-sync sends before issuing new ones.
-        self._drain_async_work()
         self.writing_check()
         self.loading_check()
         if self.enable_storage:
             self.drain_storage_control_queues()
+        self._reap_completed_async_work()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             self.storage_metrics_collector.log_storage_metrics(
                 self.cache_controller.storage_backend.get_stats()
@@ -2909,3 +2702,62 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             )
             for child in node.children.values():
                 stack.append((child, indent + 2))
+
+    # ---- TreeCore state proxies ----
+    # Temporary proxies: TreeComponent still accesses UnifiedRadixCache directly
+    # via ``self.cache``, so all proxies are removed after the split migration.
+    # TODO(Jialin): drop this block once TreeComponent references the TreeCore directly.
+
+    # ``page_size`` keeps a setter: StreamingSession forwards assignment onto its
+    # inner cache (the PrefixCacheTrait surface).
+    @property
+    def page_size(self):
+        return self.tree_core.page_size
+
+    @page_size.setter
+    def page_size(self, value) -> None:
+        self.tree_core.page_size = value
+
+    @property
+    def eviction_strategy(self):
+        return self.tree_core.eviction_strategy
+
+    @property
+    def device(self):
+        return self.tree_core.device
+
+    @property
+    def tree_components(self):
+        return self.tree_core.tree_components
+
+    @property
+    def components(self):
+        return self.tree_core.components
+
+    @property
+    def root_node(self):
+        return self.tree_core.root_node
+
+    @property
+    def lru_lists(self):
+        return self.tree_core.lru_lists
+
+    @property
+    def host_lru_lists(self):
+        return self.tree_core.host_lru_lists
+
+    @property
+    def component_evictable_size_(self):
+        return self.tree_core.component_evictable_size_
+
+    @property
+    def component_protected_size_(self):
+        return self.tree_core.component_protected_size_
+
+    @property
+    def evictable_device_leaves(self):
+        return self.tree_core.evictable_device_leaves
+
+    @property
+    def evictable_host_leaves(self):
+        return self.tree_core.evictable_host_leaves
