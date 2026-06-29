@@ -507,7 +507,10 @@ class MambaComponent(TreeComponent):
                 and pool_storage_result.extra_pool_hit_pages.get(PoolName.MAMBA, 0) >= 1
             )
             target_node = (
-                insert_result.inserted_host_node if insert_result is not None else None
+                self.cache.tree_core.node_by_id(insert_result.inserted_host_node)
+                if insert_result is not None
+                and insert_result.inserted_host_node is not None
+                else None
             )
             if (
                 host_indices is None

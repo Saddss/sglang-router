@@ -781,7 +781,12 @@ class SWAComponent(TreeComponent):
             if pool_storage_result
             else 0
         )
-        target = insert_result.inserted_host_node if insert_result else None
+        target = (
+            self.cache.tree_core.node_by_id(insert_result.inserted_host_node)
+            if insert_result is not None
+            and insert_result.inserted_host_node is not None
+            else None
+        )
         if (
             target is None
             or window_require_pages == 0

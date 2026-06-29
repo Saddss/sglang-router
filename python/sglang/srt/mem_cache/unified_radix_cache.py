@@ -843,7 +843,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 node is not self.root_node
                 and node.component_data[BASE_COMPONENT_TYPE].host_value is not None
             ):
-                result.inserted_host_node = node
+                result.inserted_host_node = node.id
             return result
 
         new_node = self.tree_core._new_node(priority=node.priority)
@@ -854,7 +854,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         node.children[child_key] = new_node
         self.tree_core._update_evictable_leaf_sets(new_node)
         self.tree_core._update_evictable_leaf_sets(node)
-        result.inserted_host_node = new_node
+        result.inserted_host_node = new_node.id
         return result
 
     # ---- Evict Helpers ----
