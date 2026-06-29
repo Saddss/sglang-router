@@ -2272,42 +2272,10 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         return self.tree_core.total_size()
 
     def all_values_flatten(self) -> torch.Tensor:
-        values = []
-
-        def _dfs(node: UnifiedTreeNode):
-            for child in node.children.values():
-                v = child.component_data[BASE_COMPONENT_TYPE].value
-                if v is not None:
-                    values.append(v)
-                _dfs(child)
-
-        _dfs(self.root_node)
-        if values:
-            return torch.cat(values)
-        return torch.tensor([], dtype=torch.int64, device=self.device)
-
-    def _all_component_values_flatten(
-        self, component_type: ComponentType
-    ) -> torch.Tensor:
-        if component_type not in self.components:
-            return torch.tensor([], dtype=torch.int64, device=self.device)
-
-        values = []
-
-        def _dfs(node: UnifiedTreeNode):
-            value = node.component_data[component_type].value
-            if value is not None:
-                values.append(value)
-            for child in node.children.values():
-                _dfs(child)
-
-        _dfs(self.root_node)
-        if values:
-            return torch.cat(values)
-        return torch.tensor([], dtype=torch.int64, device=self.device)
+        return self.tree_core.all_values_flatten()
 
     def all_mamba_values_flatten(self) -> torch.Tensor:
-        return self._all_component_values_flatten(ComponentType.MAMBA)
+        return self.tree_core.all_mamba_values_flatten()
 
     def available_and_evictable_str(self) -> str:
         if self.supports_swa():

@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Optional
 NodeId = int
 
 if TYPE_CHECKING:
+    import torch
+
     from sglang.srt.mem_cache.base_prefix_cache import (
         DecLockRefParams,
         DecLockRefResult,
@@ -104,3 +106,9 @@ class RadixTreeCoreInterface(ABC):
     def total_size(self) -> tuple[int, int]:
         """(full_tokens, aux_tokens) summed across the whole tree."""
         ...
+
+    @abstractmethod
+    def all_values_flatten(self) -> torch.Tensor: ...
+
+    @abstractmethod
+    def all_mamba_values_flatten(self) -> torch.Tensor: ...

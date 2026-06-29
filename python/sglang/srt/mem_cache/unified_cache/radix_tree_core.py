@@ -463,6 +463,44 @@ class RadixTreeCore(RadixTreeCoreInterface):
                 stack.append(child)
         return total_size, total_aux_size
 
+    def all_values_flatten(self) -> torch.Tensor:
+        values = []
+
+        def _dfs(node: UnifiedTreeNode):
+            for child in node.children.values():
+                v = child.component_data[BASE_COMPONENT_TYPE].value
+                if v is not None:
+                    values.append(v)
+                _dfs(child)
+
+        _dfs(self.root_node)
+        if values:
+            return torch.cat(values)
+        return torch.tensor([], dtype=torch.int64, device=self.device)
+
+    def _all_component_values_flatten(
+        self, component_type: ComponentType
+    ) -> torch.Tensor:
+        if component_type not in self.components:
+            return torch.tensor([], dtype=torch.int64, device=self.device)
+
+        values = []
+
+        def _dfs(node: UnifiedTreeNode):
+            value = node.component_data[component_type].value
+            if value is not None:
+                values.append(value)
+            for child in node.children.values():
+                _dfs(child)
+
+        _dfs(self.root_node)
+        if values:
+            return torch.cat(values)
+        return torch.tensor([], dtype=torch.int64, device=self.device)
+
+    def all_mamba_values_flatten(self) -> torch.Tensor:
+        return self._all_component_values_flatten(ComponentType.MAMBA)
+
     def reset(self) -> None:
         """Rebuild the root, LRUs, sizes, evictable-leaf sets, and the empty
         match result. Uses ``tree_components`` (config), so it runs before the
