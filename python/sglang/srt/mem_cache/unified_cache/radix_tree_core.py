@@ -420,6 +420,49 @@ class RadixTreeCore(RadixTreeCoreInterface):
         else:
             self.evictable_host_leaves.discard(node)
 
+    def evictable_size(self) -> int:
+        return self.component_evictable_size_.get(BASE_COMPONENT_TYPE, 0)
+
+    def protected_size(self) -> int:
+        return self.component_protected_size_.get(BASE_COMPONENT_TYPE, 0)
+
+    def full_evictable_size(self) -> int:
+        return self.evictable_size()
+
+    def full_protected_size(self) -> int:
+        return self.protected_size()
+
+    def swa_evictable_size(self) -> int:
+        return self.component_evictable_size_.get(ComponentType.SWA, 0)
+
+    def mamba_evictable_size(self) -> int:
+        return self.component_evictable_size_.get(ComponentType.MAMBA, 0)
+
+    def swa_protected_size(self) -> int:
+        return self.component_protected_size_.get(ComponentType.SWA, 0)
+
+    def mamba_protected_size(self) -> int:
+        return self.component_protected_size_.get(ComponentType.MAMBA, 0)
+
+    def total_size(self) -> tuple[int, int]:
+        total_size = 0
+        total_aux_size = 0
+        stack = [self.root_node]
+        while stack:
+            node = stack.pop()
+            full_value = node.component_data[BASE_COMPONENT_TYPE].value
+            if full_value is not None:
+                total_size += len(full_value)
+            for ct in self.tree_components:
+                if ct == BASE_COMPONENT_TYPE:
+                    continue
+                value = node.component_data[ct].value
+                if value is not None:
+                    total_aux_size += len(value)
+            for child in node.children.values():
+                stack.append(child)
+        return total_size, total_aux_size
+
     def reset(self) -> None:
         """Rebuild the root, LRUs, sizes, evictable-leaf sets, and the empty
         match result. Uses ``tree_components`` (config), so it runs before the

@@ -2245,47 +2245,31 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         return self.session.session_held_mamba_slots(active_pool_idxs)
 
     def evictable_size(self) -> int:
-        return self.component_evictable_size_.get(BASE_COMPONENT_TYPE, 0)
+        return self.tree_core.evictable_size()
 
     def protected_size(self) -> int:
-        return self.component_protected_size_.get(BASE_COMPONENT_TYPE, 0)
+        return self.tree_core.protected_size()
 
     def full_evictable_size(self) -> int:
-        return self.evictable_size()
+        return self.tree_core.full_evictable_size()
 
     def full_protected_size(self) -> int:
-        return self.protected_size()
+        return self.tree_core.full_protected_size()
 
     def swa_evictable_size(self) -> int:
-        return self.component_evictable_size_.get(ComponentType.SWA, 0)
+        return self.tree_core.swa_evictable_size()
 
     def mamba_evictable_size(self) -> int:
-        return self.component_evictable_size_.get(ComponentType.MAMBA, 0)
+        return self.tree_core.mamba_evictable_size()
 
     def swa_protected_size(self) -> int:
-        return self.component_protected_size_.get(ComponentType.SWA, 0)
+        return self.tree_core.swa_protected_size()
 
     def mamba_protected_size(self) -> int:
-        return self.component_protected_size_.get(ComponentType.MAMBA, 0)
+        return self.tree_core.mamba_protected_size()
 
-    def total_size(self):
-        total_size = 0
-        total_aux_size = 0
-        stack = [self.root_node]
-        while stack:
-            node = stack.pop()
-            full_value = node.component_data[BASE_COMPONENT_TYPE].value
-            if full_value is not None:
-                total_size += len(full_value)
-            for ct in self.tree_components:
-                if ct == BASE_COMPONENT_TYPE:
-                    continue
-                value = node.component_data[ct].value
-                if value is not None:
-                    total_aux_size += len(value)
-            for child in node.children.values():
-                stack.append(child)
-        return total_size, total_aux_size
+    def total_size(self) -> tuple[int, int]:
+        return self.tree_core.total_size()
 
     def all_values_flatten(self) -> torch.Tensor:
         values = []
