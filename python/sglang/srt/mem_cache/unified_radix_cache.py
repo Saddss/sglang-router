@@ -33,6 +33,10 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache.controller_action import (
+    ControllerAction,
+    ReplaceWriteThroughOnNodeSplit,
+)
 
 # UnifiedTreeNode / UnifiedLRUList / COMPONENT_REGISTRY live on the tree core;
 # re-exported here because other modules and tests import them from this module.
@@ -54,7 +58,6 @@ from sglang.srt.mem_cache.unified_cache_components import (
 )
 from sglang.srt.mem_cache.utils import (
     compute_node_hash_values,
-    split_node_hash_value,
 )
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_STORAGE,
@@ -777,39 +780,25 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
     def _split_node(
         self, key: RadixKey, child: UnifiedTreeNode, split_len: int
     ) -> UnifiedTreeNode:
-        new_node = self.tree_core._new_node(priority=child.priority)
-        new_node.children = {key[split_len:].child_key(self.page_size): child}
-        new_node.parent = child.parent
-        new_node.key = child.key[:split_len]
-        new_node.hit_count = child.hit_count
-        new_node.creation_time = child.creation_time
-
-        self._for_each_component_lru(child, UnifiedLRUList.remove_node)
-
-        child.parent = new_node
-        child.key = child.key[split_len:]
-        new_node.hash_value, child.hash_value = split_node_hash_value(
-            child.hash_value, split_len, self.page_size
-        )
-
-        for component in self.tree_core._components_tuple:
-            component.redistribute_on_node_split(new_parent=new_node, child=child)
-        new_node.parent.children[key.child_key(self.page_size)] = new_node
-
-        if child.backuped:
-            self._replace_pending_write_through_node(child, [new_node, child])
-
-        self._for_each_component_lru(
-            new_node, UnifiedLRUList.insert_mru, skip_existing=True
-        )
-        self._for_each_component_lru(
-            child, UnifiedLRUList.insert_mru, skip_existing=True
-        )
-        child.last_access_time = get_and_increase_time_counter()
-
-        self.tree_core._update_evictable_leaf_sets(new_node)
-        self.tree_core._update_evictable_leaf_sets(child)
+        new_node, action = self.tree_core._split_node(key, child, split_len)
+        if action is not None:
+            self._apply_controller_actions([action])
         return new_node
+
+    def _apply_controller_actions(self, actions: list[ControllerAction]) -> None:
+        for action in actions:
+            self._apply_controller_action(action)
+
+    def _apply_controller_action(self, action: ControllerAction) -> None:
+        # Forward each ControllerAction to its Controller handler by type.
+        if isinstance(action, ReplaceWriteThroughOnNodeSplit):
+            self._replace_pending_write_through_node(
+                action.ack_id,
+                action.old_node_id,
+                [action.new_node_id, action.new_child_node_id],
+            )
+        else:
+            raise AssertionError(f"unhandled ControllerAction: {type(action).__name__}")
 
     def _touch_node(self, node: UnifiedTreeNode):
         node.last_access_time = get_and_increase_time_counter()
@@ -1151,26 +1140,6 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             self.tree_core._update_evictable_leaf_sets(parent)
             cur = parent
 
-    def _for_each_component_lru(
-        self,
-        node: UnifiedTreeNode,
-        lru_op,
-        target: EvictLayer = EvictLayer.DEVICE,
-        skip_existing: bool = False,
-    ):
-        """Apply lru_op to each aux component's LRU that has data on this node.
-        If skip_existing=True, skip components already in the target LRU list."""
-        lru_dict = self.host_lru_lists if target is EvictLayer.HOST else self.lru_lists
-        for ct in self.tree_components:
-            if ct == BASE_COMPONENT_TYPE:
-                continue  # Full uses leaf sets, not LRU
-            cd = node.component_data[ct]
-            if (cd.host_value if target is EvictLayer.HOST else cd.value) is not None:
-                lru = lru_dict[ct]
-                if skip_existing and lru.in_list(node):
-                    continue
-                lru_op(lru, node)
-
     def evict_host(
         self, num_tokens: int, component_type: ComponentType = BASE_COMPONENT_TYPE
     ) -> int:
@@ -1194,7 +1163,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         self._record_remove_event(node, medium=StorageMedium.GPU)
 
         # after device eviction, insert aux components into host LRU.
-        self._for_each_component_lru(
+        self.tree_core._for_each_component_lru(
             node, UnifiedLRUList.insert_mru, target=EvictLayer.HOST, skip_existing=True
         )
         self.tree_core._update_evictable_leaf_sets(node.parent)
@@ -1332,22 +1301,17 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         )
 
     def _replace_pending_write_through_node(
-        self, old_node: UnifiedTreeNode, new_nodes: list[UnifiedTreeNode]
+        self, ack_id: int, old_node_id: NodeId, new_node_ids: list[NodeId]
     ) -> None:
-        ack_id = old_node.write_through_pending_id
-        if ack_id is None:
-            return
-
         pending = self.ongoing_write_through.get(ack_id)
         if pending is None:
             return
 
         lock_node_id, lock_params, publish_node_ids = pending
-        new_node_ids = [n.id for n in new_nodes]
         updated_node_ids = []
         replaced = False
         for node_id in publish_node_ids:
-            if node_id == old_node.id:
+            if node_id == old_node_id:
                 updated_node_ids.extend(new_node_ids)
                 replaced = True
             else:
@@ -1356,8 +1320,6 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         if not replaced:
             return
 
-        for node in new_nodes:
-            node.write_through_pending_id = ack_id
         self.ongoing_write_through[ack_id] = _OngoingWriteThrough(
             lock_node_id,
             lock_params,

@@ -32,6 +32,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache.controller_action import (
+    ControllerAction,
+    ReplaceWriteThroughOnNodeSplit,
+)
 from sglang.srt.mem_cache.unified_cache.radix_tree_core_interface import (
     NodeId,
     RadixTreeCoreInterface,
@@ -41,13 +45,14 @@ from sglang.srt.mem_cache.unified_cache_components import (
     BASE_COMPONENT_TYPE,
     ComponentData,
     ComponentType,
+    EvictLayer,
     FullComponent,
     MambaComponent,
     SWAComponent,
     TreeComponent,
     get_and_increase_time_counter,
 )
-from sglang.srt.mem_cache.utils import get_eviction_strategy
+from sglang.srt.mem_cache.utils import get_eviction_strategy, split_node_hash_value
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -419,6 +424,72 @@ class RadixTreeCore(RadixTreeCoreInterface):
             self.evictable_host_leaves.add(node)
         else:
             self.evictable_host_leaves.discard(node)
+
+    def _for_each_component_lru(
+        self,
+        node: UnifiedTreeNode,
+        lru_op,
+        target: EvictLayer = EvictLayer.DEVICE,
+        skip_existing: bool = False,
+    ):
+        """Apply lru_op to each aux component's LRU that has data on this node.
+        If skip_existing=True, skip components already in the target LRU list."""
+        lru_dict = self.host_lru_lists if target is EvictLayer.HOST else self.lru_lists
+        for ct in self.tree_components:
+            if ct == BASE_COMPONENT_TYPE:
+                continue  # Full uses leaf sets, not LRU
+            cd = node.component_data[ct]
+            if (cd.host_value if target is EvictLayer.HOST else cd.value) is not None:
+                lru = lru_dict[ct]
+                if skip_existing and lru.in_list(node):
+                    continue
+                lru_op(lru, node)
+
+    def _split_node(
+        self, key: RadixKey, child: UnifiedTreeNode, split_len: int
+    ) -> tuple[UnifiedTreeNode, Optional[ControllerAction]]:
+        new_node = self._new_node(priority=child.priority)
+        new_node.children = {key[split_len:].child_key(self.page_size): child}
+        new_node.parent = child.parent
+        new_node.key = child.key[:split_len]
+        new_node.hit_count = child.hit_count
+        new_node.creation_time = child.creation_time
+
+        self._for_each_component_lru(child, UnifiedLRUList.remove_node)
+
+        child.parent = new_node
+        child.key = child.key[split_len:]
+        new_node.hash_value, child.hash_value = split_node_hash_value(
+            child.hash_value, split_len, self.page_size
+        )
+
+        for component in self._components_tuple:
+            component.redistribute_on_node_split(new_parent=new_node, child=child)
+        new_node.parent.children[key.child_key(self.page_size)] = new_node
+
+        # A split of a backuped node tells the Controller to fix its publish list.
+        action: Optional[ControllerAction] = None
+        if child.write_through_pending_id is not None:
+            ack_id = child.write_through_pending_id
+            new_node.write_through_pending_id = ack_id
+            action = ReplaceWriteThroughOnNodeSplit(
+                ack_id=ack_id,
+                old_node_id=child.id,
+                new_node_id=new_node.id,
+                new_child_node_id=child.id,
+            )
+
+        self._for_each_component_lru(
+            new_node, UnifiedLRUList.insert_mru, skip_existing=True
+        )
+        self._for_each_component_lru(
+            child, UnifiedLRUList.insert_mru, skip_existing=True
+        )
+        child.last_access_time = get_and_increase_time_counter()
+
+        self._update_evictable_leaf_sets(new_node)
+        self._update_evictable_leaf_sets(child)
+        return new_node, action
 
     def evictable_size(self) -> int:
         return self.component_evictable_size_.get(BASE_COMPONENT_TYPE, 0)
