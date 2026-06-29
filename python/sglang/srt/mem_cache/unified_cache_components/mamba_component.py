@@ -103,10 +103,10 @@ class MambaComponent(TreeComponent):
                     # request's window boundary all the way to root and
                     # over-decrements SWA locks held by other resident requests
                     # on ancestor nodes.
-                    lock_result = self.cache.inc_lock_ref(last_node)
+                    lock_result = self.cache.inc_lock_ref(last_node.id)
                     self.cache.evict(EvictParams(num_tokens=0, mamba_num=1))
                     dst_index = self.cache.req_to_token_pool.mamba_allocator.alloc(1)
-                    self.cache.dec_lock_ref(last_node, lock_result.to_dec_params())
+                    self.cache.dec_lock_ref(last_node.id, lock_result.to_dec_params())
                     assert dst_index is not None, "Can not alloc mamba cache"
                 req.mamba_pool_idx = dst_index[0]
             req.mamba_cow_src_index = mamba_value
@@ -333,12 +333,8 @@ class MambaComponent(TreeComponent):
                 )
             else:
                 mamba_value_donated = self._alloc_mamba_slot()
-                # mamba_pool is a pure PHYSICAL store; translate both slot ids
-                # virtual->physical (identity for the non-unified memory pool) first.
-                translate = self.cache.req_to_token_pool.translate_mamba_indices
                 self.cache.req_to_token_pool.mamba_pool.copy_from(
-                    translate(req.mamba_pool_idx.unsqueeze(0)),
-                    translate(mamba_value_donated),
+                    req.mamba_pool_idx.unsqueeze(0), mamba_value_donated
                 )
             insert_params.mamba_value = mamba_value_donated
             return cache_len
@@ -556,5 +552,5 @@ class MambaComponent(TreeComponent):
                     x, self, target=EvictLayer.HOST, tracker=tracker
                 )
                 self.cache._cascade_evict(x, self, tracker, target=EvictLayer.HOST)
-                self.cache._update_evictable_leaf_sets(x)
+                self.cache.tree_core._update_evictable_leaf_sets(x)
             x = x_next

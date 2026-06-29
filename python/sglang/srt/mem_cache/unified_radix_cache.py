@@ -4,7 +4,7 @@ import logging
 import threading
 import time
 from queue import Empty, Queue
-from typing import TYPE_CHECKING, Any, Iterator, NamedTuple, Optional, TypeVar
+from typing import TYPE_CHECKING, Iterator, NamedTuple, Optional, TypeVar
 
 import torch
 
@@ -423,13 +423,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             return result
         if self.disable:
             return IncLockRefResult()
-        node = self.resolve_node_handle(node_id)
-        result = IncLockRefResult()
-        for component in self.tree_core._components_tuple:
-            result = component.acquire_component_lock(node=node, result=result)
-
-        self._update_evictable_leaf_sets(node)
-        return result
+        return self.tree_core.inc_lock_ref(node_id)
 
     def dec_lock_ref(
         self,
@@ -442,63 +436,28 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             return result
         if self.disable:
             return DecLockRefResult()
-        node = self.resolve_node_handle(node_id)
-        for component in self.tree_core._components_tuple:
-            if skip_swa and component.component_type == ComponentType.SWA:
-                continue
-            component.release_component_lock(node=node, params=params)
-
-        self._update_evictable_leaf_sets(node)
-        # TODO: delta is not aggregated from components; no caller uses it yet.
-        return DecLockRefResult()
+        return self.tree_core.dec_lock_ref(node_id, params, skip_swa)
 
     def dec_swa_lock_only(
         self,
         node_id: NodeId,
         swa_uuid_for_lock: Optional[int] = None,
     ) -> None:
-        """Early-release the SWA portion of a request's tree lock, plus any
-        strictly-lower-priority locks (e.g. Mamba) co-located on `node`.
-        """
         if self.disable:
             return
-        node = self.resolve_node_handle(node_id)
-        swa_component = self.components.get(ComponentType.SWA)
-        if swa_component is None:
-            return
-        swa_component.release_window_lock(node, swa_uuid_for_lock)
-
-        # Drop strictly-lower-priority locks (e.g. Mamba) co-located on `node`.
-        swa_priority = swa_component.eviction_priority(is_leaf=False)
-        dec_params = DecLockRefParams(swa_uuid_for_lock=swa_uuid_for_lock)
-        for comp in self.tree_core._components_tuple:
-            if comp.eviction_priority(is_leaf=False) < swa_priority:
-                comp.release_component_lock(node, dec_params)
+        self.tree_core.dec_swa_lock_only(node_id, swa_uuid_for_lock)
 
     def inc_host_lock_ref(self, node_id: NodeId) -> IncLockRefResult:
         if self.disable:
             return IncLockRefResult()
-        node = self.resolve_node_handle(node_id)
-        result = IncLockRefResult()
-        for component in self.tree_core._components_tuple:
-            result = component.acquire_component_lock(
-                node=node, result=result, lock_host=True
-            )
-
-        self._update_evictable_leaf_sets(node)
-        return result
+        return self.tree_core.inc_host_lock_ref(node_id)
 
     def dec_host_lock_ref(
         self, node_id: NodeId, params: Optional[DecLockRefParams] = None
     ) -> DecLockRefResult:
         if self.disable:
             return DecLockRefResult()
-        node = self.resolve_node_handle(node_id)
-        for component in self.tree_core._components_tuple:
-            component.release_component_lock(node=node, params=params, lock_host=True)
-
-        self._update_evictable_leaf_sets(node)
-        return DecLockRefResult()
+        return self.tree_core.dec_host_lock_ref(node_id, params)
 
     def cache_finished_req(self, req: Req, is_insert: bool = True, **kwargs) -> None:
         if self.session.try_cache_finished_req(req, is_insert=is_insert, **kwargs):
@@ -848,8 +807,8 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         )
         child.last_access_time = get_and_increase_time_counter()
 
-        self._update_evictable_leaf_sets(new_node)
-        self._update_evictable_leaf_sets(child)
+        self.tree_core._update_evictable_leaf_sets(new_node)
+        self.tree_core._update_evictable_leaf_sets(child)
         return new_node
 
     def _touch_node(self, node: UnifiedTreeNode):
@@ -876,8 +835,8 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         if self.enable_storage:
             new_node.hash_value = compute_node_hash_values(new_node, self.page_size)
 
-        self._update_evictable_leaf_sets(new_node)
-        self._update_evictable_leaf_sets(parent)
+        self.tree_core._update_evictable_leaf_sets(new_node)
+        self.tree_core._update_evictable_leaf_sets(parent)
         self._record_store_event(new_node)
         return new_node
 
@@ -892,9 +851,9 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         n = len(fresh_value)
         cd.value = fresh_value.clone()
         self.component_evictable_size_[ct] += n
-        self._update_evictable_leaf_sets(node)
+        self.tree_core._update_evictable_leaf_sets(node)
         if node.parent is not None:
-            self._update_evictable_leaf_sets(node.parent)
+            self.tree_core._update_evictable_leaf_sets(node.parent)
         self._record_store_event(node, medium=StorageMedium.GPU)
 
     def _insert_helper(
@@ -1052,8 +1011,8 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         new_node.hash_value = hash_value
         new_node.component_data[BASE_COMPONENT_TYPE].host_value = host_value.clone()
         node.children[child_key] = new_node
-        self._update_evictable_leaf_sets(new_node)
-        self._update_evictable_leaf_sets(node)
+        self.tree_core._update_evictable_leaf_sets(new_node)
+        self.tree_core._update_evictable_leaf_sets(node)
         result.inserted_host_node = new_node
         return result
 
@@ -1109,7 +1068,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         ):
             node.component_data[trigger.component_type].value = None
 
-        self._update_evictable_leaf_sets(node)
+        self.tree_core._update_evictable_leaf_sets(node)
 
     def _remove_leaf_from_parent(self, node: UnifiedTreeNode):
         key = node.key.child_key(self.page_size)
@@ -1165,7 +1124,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             has_host = cur.component_data[ct].host_value is not None
 
             if has_device:
-                self._update_evictable_leaf_sets(cur)
+                self.tree_core._update_evictable_leaf_sets(cur)
                 break
 
             # Full device absent — clean up orphaned aux device data.
@@ -1176,7 +1135,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                     )
 
             if has_host:
-                self._update_evictable_leaf_sets(cur)
+                self.tree_core._update_evictable_leaf_sets(cur)
                 break
 
             # Full absent on both layers — evict remaining host data, delete.
@@ -1189,7 +1148,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             self.evictable_host_leaves.discard(cur)
             self._remove_leaf_from_parent(cur)
             parent = cur.parent
-            self._update_evictable_leaf_sets(parent)
+            self.tree_core._update_evictable_leaf_sets(parent)
             cur = parent
 
     def _for_each_component_lru(
@@ -1222,51 +1181,6 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             comp.drive_host_eviction(num_tokens, tracker)
         return tracker[component_type]
 
-    def _is_device_leaf(self, node: UnifiedTreeNode) -> bool:
-        """D-leaf: Full device value present, no child with Full KV on device,
-        unlocked, not root.
-
-        Only the Full (base) component is required; auxiliary components
-        (Mamba, SWA) are not mandatory for D-leaf membership."""
-        ct = BASE_COMPONENT_TYPE
-        if node is self.root_node or node.evicted:
-            return False
-        if any(cd.lock_ref > 0 for cd in node.component_data):
-            return False
-        if any(
-            child.component_data[ct].value is not None
-            for child in node.children.values()
-        ):
-            return False
-        return True
-
-    def _is_host_leaf(self, node: UnifiedTreeNode) -> bool:
-        """H-leaf: evicted, Full host value present, no children, unlocked, not root.
-
-        Only the Full (base) component host_value is required; auxiliary
-        components are not mandatory for H-leaf membership."""
-        if node is self.root_node or not node.evicted:
-            return False
-        if not node.backuped:
-            return False
-        if any(cd.host_lock_ref > 0 for cd in node.component_data):
-            return False
-        if len(node.children) > 0:
-            return False
-        return True
-
-    def _update_evictable_leaf_sets(self, node: UnifiedTreeNode) -> None:
-        """Update both device and host leaf sets for a node."""
-        if self._is_device_leaf(node):
-            self.evictable_device_leaves.add(node)
-        else:
-            self.evictable_device_leaves.discard(node)
-
-        if self._is_host_leaf(node):
-            self.evictable_host_leaves.add(node)
-        else:
-            self.evictable_host_leaves.discard(node)
-
     def _evict_to_host(
         self, node: UnifiedTreeNode, tracker: Optional[dict[ComponentType, int]] = None
     ) -> None:
@@ -1283,7 +1197,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         self._for_each_component_lru(
             node, UnifiedLRUList.insert_mru, target=EvictLayer.HOST, skip_existing=True
         )
-        self._update_evictable_leaf_sets(node.parent)
+        self.tree_core._update_evictable_leaf_sets(node.parent)
 
     def _evict_device_leaf(
         self, node: UnifiedTreeNode, tracker: dict[ComponentType, int]
@@ -1296,7 +1210,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         All freed device tokens are accumulated into *tracker*.
         """
-        assert self._is_device_leaf(node), f"node {node.id} is not a D-leaf"
+        assert self.tree_core._is_device_leaf(node), f"node {node.id} is not a D-leaf"
         if not node.backuped:
             if (
                 self.cache_controller is not None
@@ -1318,7 +1232,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 self.evictable_device_leaves.discard(node)
                 parent = node.parent
                 self._remove_leaf_from_parent(node)
-                self._update_evictable_leaf_sets(parent)
+                self.tree_core._update_evictable_leaf_sets(parent)
                 self._iteratively_delete_tombstone_leaf(node, tracker)
                 return
         self._evict_to_host(node, tracker)
@@ -1329,7 +1243,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         """Atomically evict all components on a host leaf.
 
         All freed tokens are accumulated into *tracker*."""
-        assert self._is_host_leaf(node), f"node {node.id} is not an H-leaf"
+        assert self.tree_core._is_host_leaf(node), f"node {node.id} is not an H-leaf"
 
         self._record_remove_event(node, medium=StorageMedium.CPU)
         for comp in self.tree_core._components_tuple:
@@ -1403,7 +1317,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         lock_params = None
         if not write_back:
-            lock_params = self.inc_lock_ref(node).to_dec_params()
+            lock_params = self.inc_lock_ref(node.id).to_dec_params()
         self._track_write_through_node(node, lock_params)
         return len(host_indices)
 
@@ -1456,7 +1370,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 node.write_through_pending_id = None
             self._record_store_event(node, medium=StorageMedium.CPU)
         if lock_params is not None:
-            self.dec_lock_ref(lock_node, lock_params)
+            self.dec_lock_ref(lock_node.id, lock_params)
         if self.enable_storage:
             # Back up each fragment: after a split, lock_node only holds the
             # suffix; the prefix fragment must be persisted as well.
@@ -1474,14 +1388,14 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             return False
 
         start_time = time.perf_counter()
-        host_anchor_params = self.inc_host_lock_ref(best_match_node).to_dec_params()
+        host_anchor_params = self.inc_host_lock_ref(best_match_node.id).to_dec_params()
         # Build KV transfer
         kv_xfer = self.components[BASE_COMPONENT_TYPE].build_hicache_transfers(
             best_match_node, CacheTransferPhase.LOAD_BACK
         )[0]
 
         # Lock path & pre-evict if device pool is insufficient
-        result = self.inc_lock_ref(best_match_node)
+        result = self.inc_lock_ref(best_match_node.id)
         ancestor_lock_params = result.to_dec_params()
         kv_tokens = len(kv_xfer.host_indices)
 
@@ -1505,8 +1419,8 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         if (kv_tokens < self.load_back_threshold and not comp_xfers) or (
             mem_quota is not None and kv_tokens > mem_quota + result.delta
         ):
-            self.dec_lock_ref(best_match_node, ancestor_lock_params)
-            self.dec_host_lock_ref(best_match_node, host_anchor_params)
+            self.dec_lock_ref(best_match_node.id, ancestor_lock_params)
+            self.dec_host_lock_ref(best_match_node.id, host_anchor_params)
             return False
 
         if self.supports_swa():
@@ -1517,8 +1431,8 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             needed = kv_tokens - avail
             result = self.evict(EvictParams(num_tokens=needed))
             if result.num_tokens_evicted < needed:
-                self.dec_lock_ref(best_match_node, ancestor_lock_params)
-                self.dec_host_lock_ref(best_match_node, host_anchor_params)
+                self.dec_lock_ref(best_match_node.id, ancestor_lock_params)
+                self.dec_host_lock_ref(best_match_node.id, host_anchor_params)
                 return False
 
         # Load H→D
@@ -1530,9 +1444,9 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             extra_pools=aux_xfers or None,
         )
 
-        self.dec_lock_ref(best_match_node, ancestor_lock_params)
+        self.dec_lock_ref(best_match_node.id, ancestor_lock_params)
         if device_indices is None:
-            self.dec_host_lock_ref(best_match_node, host_anchor_params)
+            self.dec_host_lock_ref(best_match_node.id, host_anchor_params)
             return False
 
         # Commit: each component gets only its own transfers
@@ -1551,10 +1465,10 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 xfers,
             )
 
-        self._update_evictable_leaf_sets(best_match_node)
+        self.tree_core._update_evictable_leaf_sets(best_match_node)
         self.ongoing_load_back[best_match_node.id] = _OngoingLoadBack(
             best_match_node,
-            self.inc_lock_ref(best_match_node).to_dec_params(),
+            self.inc_lock_ref(best_match_node.id).to_dec_params(),
             host_anchor_params,
         )
 
@@ -1673,7 +1587,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         )
         self.ongoing_backup[operation_id] = (
             node,
-            self.inc_host_lock_ref(node).to_dec_params(),
+            self.inc_host_lock_ref(node.id).to_dec_params(),
         )
 
     def prefetch_from_storage(
@@ -1700,7 +1614,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         ):
             return
 
-        anchor_lock_params = self.inc_host_lock_ref(last_host_node).to_dec_params()
+        anchor_lock_params = self.inc_host_lock_ref(last_host_node.id).to_dec_params()
         host_indices = self.cache_controller.mem_pool_host.alloc(prefetch_length)
         if host_indices is None:
             self.evict_host(prefetch_length)
@@ -1714,10 +1628,10 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                     prefetch_length
                 )
             else:
-                self.dec_host_lock_ref(last_host_node, anchor_lock_params)
+                self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
                 return
         if host_indices is None:
-            self.dec_host_lock_ref(last_host_node, anchor_lock_params)
+            self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
             return
 
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
@@ -1746,7 +1660,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 host_indices=host_indices,
                 extra_pools=[x for xfers in comp_xfers.values() for x in xfers],
             )
-            self.dec_host_lock_ref(last_host_node, anchor_lock_params)
+            self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
             return
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
@@ -1870,7 +1784,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         self.cache_controller.append_host_mem_release(
             host_indices[min_completed_tokens:completed_tokens]
         )
-        self.dec_host_lock_ref(last_host_node, anchor_lock_params)
+        self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
         del self.ongoing_prefetch[req_id]
         self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
 
@@ -1919,7 +1833,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         completed_tokens, _ = self.cache_controller.terminate_prefetch(operation)
         self._barrier_attn_groups()
-        self.dec_host_lock_ref(last_host_node, anchor_lock_params)
+        self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
         del self.ongoing_prefetch[rid]
         self.cache_controller.append_host_mem_release(
             host_indices=host_indices[:completed_tokens],
@@ -1965,7 +1879,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 cc.append_host_mem_release(
                     extra_pools=[x for xfers in comp_xfers.values() for x in xfers]
                 )
-                self.dec_host_lock_ref(last_host_node, anchor_lock_params)
+                self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
                 cc.prefetch_tokens_occupied -= len(prefetch_key)
                 if cc.prefetch_tokens_occupied < 0:
                     cc.prefetch_tokens_occupied = 0
@@ -1978,7 +1892,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 entry = self.ongoing_backup.pop(operation.id, None)
                 if entry is not None:
                     node, lock_params = entry
-                    self.dec_host_lock_ref(node, lock_params)
+                    self.dec_host_lock_ref(node.id, lock_params)
                 if (
                     log_metrics
                     and self.enable_storage_metrics
@@ -2207,8 +2121,8 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             finish_event.synchronize()
             for ack_id in ack_list:
                 node, lock_params, host_lock_params = self.ongoing_load_back.pop(ack_id)
-                self.dec_lock_ref(node, lock_params)
-                self.dec_host_lock_ref(node, host_lock_params)
+                self.dec_lock_ref(node.id, lock_params)
+                self.dec_host_lock_ref(node.id, host_lock_params)
             finish_count -= 1
 
     # ---- HiCache: Scheduler Entry Points ----
@@ -2536,9 +2450,9 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                     E(f"node {nid} {ct} evicted but lock_ref={cd.lock_ref}")
 
             # Collect expected leaf qualification (single pass)
-            if self._is_device_leaf(node):
+            if self.tree_core._is_device_leaf(node):
                 expected_dev_leaves.add(node)
-            if self._is_host_leaf(node):
+            if self.tree_core._is_host_leaf(node):
                 expected_hst_leaves.add(node)
 
         # ── PART 3: Tracking structures ──

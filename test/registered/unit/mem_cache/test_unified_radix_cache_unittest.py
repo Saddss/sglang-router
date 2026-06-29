@@ -894,7 +894,7 @@ class UnifiedRadixCacheSuite:
         kv_indices = self._alloc(allocator, kv_len)
         req_to_token_pool.write((req.req_pool_idx, slice(0, kv_len)), kv_indices)
         req.kv_committed_len = kv_len
-        req.last_node = tree.root_node
+        req.last_node = tree.root_node.id
         req.cache_protected_len = 0
         req.swa_uuid_for_lock = None
         req.extra_key = None
@@ -929,7 +929,7 @@ class UnifiedRadixCacheSuite:
         req_to_token_pool.write((req.req_pool_idx, slice(0, kv_len)), kv_indices)
         req.kv_committed_len = kv_len
         req.kv_allocated_len = kv_len
-        req.last_node = tree.root_node
+        req.last_node = tree.root_node.id
         req.cache_protected_len = 0
         req.swa_uuid_for_lock = None
         req.extra_key = None
@@ -973,7 +973,7 @@ class UnifiedRadixCacheSuite:
         kv_indices = self._alloc(allocator, kv_len)
         req_to_token_pool.write((req.req_pool_idx, slice(0, kv_len)), kv_indices)
         req.kv_committed_len = kv_len
-        req.last_node = tree.root_node
+        req.last_node = tree.root_node.id
         req.cache_protected_len = 0
         req.swa_uuid_for_lock = None
         req.extra_key = None
@@ -1001,7 +1001,7 @@ class UnifiedRadixCacheSuite:
         kv_indices = self._alloc(allocator, kv_len)
         req_to_token_pool.write((req.req_pool_idx, slice(0, kv_len)), kv_indices)
         req.kv_committed_len = kv_len
-        req.last_node = tree.root_node
+        req.last_node = tree.root_node.id
         req.cache_protected_len = 0
         req.swa_uuid_for_lock = None
         req.extra_key = None
@@ -1126,7 +1126,7 @@ class UnifiedRadixCacheSuite:
         kv_indices = self._alloc(allocator, kv_len)
         req_to_token_pool.write((req.req_pool_idx, slice(0, kv_len)), kv_indices)
         req.kv_committed_len = kv_len
-        req.last_node = tree.root_node
+        req.last_node = tree.root_node.id
         req.cache_protected_len = 0
         req.swa_uuid_for_lock = None
         req.extra_key = None
@@ -1291,9 +1291,9 @@ class UnifiedRadixCacheSuite:
         # strictly-lower-tier Mamba lock (the co-located Mamba is useless once SWA
         # is gone), leaving only the Full path-lock held. This is what guarantees
         # the later SWA-eviction cascade never meets a legitimately-locked Mamba.
-        lock_result = tree.inc_lock_ref(node_a)
+        lock_result = tree.inc_lock_ref(node_a.id)
         self.assertGreaterEqual(mamba_cd.lock_ref, 1, "Mamba locked before release")
-        tree.dec_swa_lock_only(node_a, lock_result.swa_uuid_for_lock)
+        tree.dec_swa_lock_only(node_a.id, lock_result.swa_uuid_for_lock)
         self.assertEqual(swa_cd.lock_ref, 0)
         self.assertEqual(
             mamba_cd.lock_ref, 0, "dec_swa_lock_only drops the lower-tier Mamba lock"
@@ -1323,7 +1323,7 @@ class UnifiedRadixCacheSuite:
         self.assertIsNone(swa_cd.value, "A's SWA was freed by its own eviction")
         tree.sanity_check()
 
-        tree.dec_lock_ref(node_a, DecLockRefParams(swa_uuid_for_lock=None))
+        tree.dec_lock_ref(node_a.id, DecLockRefParams(swa_uuid_for_lock=None))
         tree.sanity_check()
 
     def test_swa_early_release_drops_co_located_mamba_lock(self):
@@ -1347,7 +1347,7 @@ class UnifiedRadixCacheSuite:
         self.assertIsNotNone(mamba_cd.value, "A must hold a Mamba checkpoint")
 
         # Natural lock acquisition — records inc_lock_ref in the lock trace.
-        lock_result = tree.inc_lock_ref(node_a)
+        lock_result = tree.inc_lock_ref(node_a.id)
         self.assertGreaterEqual(swa_cd.lock_ref, 1, "SWA locked")
         self.assertGreaterEqual(mamba_cd.lock_ref, 1, "Mamba locked")
         self.assertGreaterEqual(full_cd.lock_ref, 1, "Full locked")
@@ -1355,7 +1355,7 @@ class UnifiedRadixCacheSuite:
         # Early SWA release (decode advanced past the window), via the public
         # path the scheduler calls. The leaf's SWA is tombstoned and the
         # co-located lower-tier Mamba lock must drop in the same release.
-        tree.dec_swa_lock_only(node_a, lock_result.swa_uuid_for_lock)
+        tree.dec_swa_lock_only(node_a.id, lock_result.swa_uuid_for_lock)
         self.assertEqual(swa_cd.lock_ref, 0, "SWA early-released")
         self.assertEqual(
             mamba_cd.lock_ref,
@@ -1475,7 +1475,7 @@ class UnifiedRadixCacheSuite:
         self.assertGreater(len(node_a.children), 0, "A must have children")
 
         self.assertFalse(
-            tree._is_device_leaf(node_a),
+            tree.tree_core._is_device_leaf(node_a),
             "A is not a device-leaf while child holds Full on device",
         )
 
@@ -1500,14 +1500,14 @@ class UnifiedRadixCacheSuite:
             self.assertIsNone(desc.component_data[ComponentType.FULL].value)
 
         self.assertTrue(
-            tree._is_device_leaf(node_a),
+            tree.tree_core._is_device_leaf(node_a),
             "A is a HiCache device-leaf (no child with Full on device)",
         )
         self.assertGreater(len(node_a.children), 0, "A still has tree-children")
         self.assertIn(node_a, tree.evictable_device_leaves)
         tree.sanity_check()
 
-        lock_result = tree.inc_lock_ref(node_a)
+        lock_result = tree.inc_lock_ref(node_a.id)
         swa_cd = node_a.component_data[ComponentType.SWA]
         mamba_cd = node_a.component_data[ComponentType.MAMBA]
         full_cd = node_a.component_data[ComponentType.FULL]
@@ -1515,7 +1515,7 @@ class UnifiedRadixCacheSuite:
         self.assertGreaterEqual(mamba_cd.lock_ref, 1)
         self.assertGreaterEqual(full_cd.lock_ref, 1)
 
-        tree.dec_swa_lock_only(node_a, lock_result.swa_uuid_for_lock)
+        tree.dec_swa_lock_only(node_a.id, lock_result.swa_uuid_for_lock)
         self.assertEqual(swa_cd.lock_ref, 0, "SWA released")
         self.assertEqual(mamba_cd.lock_ref, 0, "Mamba dropped by dec_swa_lock_only")
         self.assertGreaterEqual(full_cd.lock_ref, 1, "Full kept by contract")
@@ -1529,9 +1529,9 @@ class UnifiedRadixCacheSuite:
         )
 
         tree.dec_lock_ref(
-            node_a, DecLockRefParams(swa_uuid_for_lock=None), skip_swa=True
+            node_a.id, DecLockRefParams(swa_uuid_for_lock=None), skip_swa=True
         )
-        self.assertTrue(tree._is_device_leaf(node_a))
+        self.assertTrue(tree.tree_core._is_device_leaf(node_a))
         tree.sanity_check()
 
     def test_swa_evict_full_leaf_cascades_all(self):
@@ -1610,13 +1610,13 @@ class UnifiedRadixCacheSuite:
                     self.assertEqual(len(swa_val), len(seq))
                     self.assertIs(leaf.parent, tree.root_node)
 
-                lock_result = tree.inc_lock_ref(leaf)
+                lock_result = tree.inc_lock_ref(leaf.id)
                 # SWA pins one window; full attention pins everything.
                 self.assertEqual(tree.swa_protected_size(), len(swa_val))
                 self.assertEqual(tree.full_protected_size(), len(seq))
                 tree.sanity_check()
                 tree.dec_lock_ref(
-                    leaf,
+                    leaf.id,
                     DecLockRefParams(swa_uuid_for_lock=lock_result.swa_uuid_for_lock),
                 )
                 tree.sanity_check()
@@ -1824,7 +1824,7 @@ class UnifiedRadixCacheSuite:
         kv_indices = self._alloc(allocator, pre_len)
         req_to_token_pool.write((req.req_pool_idx, slice(0, pre_len)), kv_indices)
         req.kv_committed_len = pre_len
-        req.last_node = tree.root_node
+        req.last_node = tree.root_node.id
         req.cache_protected_len = 0
         req.swa_uuid_for_lock = None
         req.extra_key = None
@@ -1876,7 +1876,7 @@ class UnifiedRadixCacheSuite:
         kv_indices = self._alloc(allocator, pre_len)
         req_to_token_pool.write((req.req_pool_idx, slice(0, pre_len)), kv_indices)
         req.kv_committed_len = pre_len
-        req.last_node = tree.root_node
+        req.last_node = tree.root_node.id
         req.cache_protected_len = 0
         req.swa_uuid_for_lock = None
         req.extra_key = None
@@ -2014,7 +2014,7 @@ class UnifiedRadixCacheSuite:
         self.assertIsNotNone(full_cd.value)
         self.assertIsNotNone(aux_cd.value)
 
-        lock_result = tree.inc_lock_ref(node)
+        lock_result = tree.inc_lock_ref(node.id)
         self.assertGreater(full_cd.lock_ref, 0)
         self.assertGreater(aux_cd.lock_ref, 0)
 
@@ -2041,7 +2041,7 @@ class UnifiedRadixCacheSuite:
         self.assertFalse(tree.lru_lists[aux].in_list(node))
 
         tree.dec_lock_ref(
-            node,
+            node.id,
             DecLockRefParams(swa_uuid_for_lock=lock_result.swa_uuid_for_lock),
         )
         tree.sanity_check()
@@ -3293,8 +3293,8 @@ class UnifiedRadixCacheSuite:
         for node, lock_params, host_lock_params in list(
             tree.ongoing_load_back.values()
         ):
-            tree.dec_lock_ref(node, lock_params)
-            tree.dec_host_lock_ref(node, host_lock_params)
+            tree.dec_lock_ref(node.id, lock_params)
+            tree.dec_host_lock_ref(node.id, host_lock_params)
         tree.ongoing_load_back.clear()
 
     def _finish_pending_loads(self, tree):
@@ -3904,7 +3904,7 @@ class UnifiedRadixCacheSuite:
         tree.host_lru_lists[ComponentType.SWA].insert_mru(tombstone)
         tree.component_evictable_size_[ComponentType.SWA] -= len(old_swa)
 
-        temp_lock = tree.inc_lock_ref(leaf)
+        temp_lock = tree.inc_lock_ref(leaf.id)
         self.assertEqual(cd.lock_ref, 0)
 
         xfer = tree.components[ComponentType.SWA].build_hicache_transfers(
@@ -3917,15 +3917,15 @@ class UnifiedRadixCacheSuite:
             leaf, CacheTransferPhase.LOAD_BACK, transfers=[xfer]
         )
 
-        load_back_lock = tree.inc_lock_ref(leaf)
-        request_lock = tree.inc_lock_ref(leaf)
+        load_back_lock = tree.inc_lock_ref(leaf.id)
+        request_lock = tree.inc_lock_ref(leaf.id)
         self.assertEqual(cd.lock_ref, 2)
 
-        tree.dec_lock_ref(leaf, temp_lock.to_dec_params())
+        tree.dec_lock_ref(leaf.id, temp_lock.to_dec_params())
         self.assertEqual(cd.lock_ref, 2)
 
-        tree.dec_lock_ref(leaf, load_back_lock.to_dec_params())
-        tree.dec_lock_ref(leaf, request_lock.to_dec_params())
+        tree.dec_lock_ref(leaf.id, load_back_lock.to_dec_params())
+        tree.dec_lock_ref(leaf.id, request_lock.to_dec_params())
         self.assertEqual(cd.lock_ref, 0)
 
     def test_hicache_swa_load_back_uses_full_pool_capacity(self):
@@ -4046,7 +4046,7 @@ class UnifiedRadixCacheSuite:
         self.assertEqual(cd_y.lock_ref, 0)
         self.assertEqual(cd_a.lock_ref, 0)
 
-        temp_lock = tree.inc_lock_ref(anchor)
+        temp_lock = tree.inc_lock_ref(anchor.id)
         self.assertEqual(cd_anchor.lock_ref, 0)
         self.assertEqual(cd_y.lock_ref, 1)
         self.assertEqual(cd_a.lock_ref, 1)
@@ -4055,17 +4055,17 @@ class UnifiedRadixCacheSuite:
 
         cd_anchor.value = anchor_value
 
-        second_lock = tree.inc_lock_ref(anchor)
+        second_lock = tree.inc_lock_ref(anchor.id)
         self.assertEqual(cd_anchor.lock_ref, 1)
         self.assertEqual(cd_y.lock_ref, 2)
         self.assertEqual(cd_a.lock_ref, 2)
 
-        tree.dec_lock_ref(anchor, temp_lock.to_dec_params())
+        tree.dec_lock_ref(anchor.id, temp_lock.to_dec_params())
         self.assertEqual(cd_anchor.lock_ref, 1)
         self.assertEqual(cd_y.lock_ref, 1)
         self.assertEqual(cd_a.lock_ref, 1)
 
-        tree.dec_lock_ref(anchor, second_lock.to_dec_params())
+        tree.dec_lock_ref(anchor.id, second_lock.to_dec_params())
         self.assertEqual(cd_anchor.lock_ref, 0)
         self.assertEqual(cd_y.lock_ref, 0)
         self.assertEqual(cd_a.lock_ref, 0)
@@ -4094,7 +4094,7 @@ class UnifiedRadixCacheSuite:
         tree.host_lru_lists[ComponentType.MAMBA].insert_mru(node)
         tree.component_evictable_size_[ComponentType.MAMBA] -= len(old_mamba)
 
-        temp_lock = tree.inc_lock_ref(node)
+        temp_lock = tree.inc_lock_ref(node.id)
         self.assertEqual(cd.lock_ref, 0)
 
         xfer = tree.components[ComponentType.MAMBA].build_hicache_transfers(
@@ -4107,15 +4107,15 @@ class UnifiedRadixCacheSuite:
             node, CacheTransferPhase.LOAD_BACK, transfers=[xfer]
         )
 
-        load_back_lock = tree.inc_lock_ref(node)
-        request_lock = tree.inc_lock_ref(node)
+        load_back_lock = tree.inc_lock_ref(node.id)
+        request_lock = tree.inc_lock_ref(node.id)
         self.assertEqual(cd.lock_ref, 2)
 
-        tree.dec_lock_ref(node, temp_lock.to_dec_params())
+        tree.dec_lock_ref(node.id, temp_lock.to_dec_params())
         self.assertEqual(cd.lock_ref, 2)
 
-        tree.dec_lock_ref(node, load_back_lock.to_dec_params())
-        tree.dec_lock_ref(node, request_lock.to_dec_params())
+        tree.dec_lock_ref(node.id, load_back_lock.to_dec_params())
+        tree.dec_lock_ref(node.id, request_lock.to_dec_params())
         self.assertEqual(cd.lock_ref, 0)
 
     def test_hicache_mixed_backup_evict_insert(self):
@@ -4168,13 +4168,13 @@ class UnifiedRadixCacheSuite:
         self.assertFalse(leaf.backuped)
         self.assertFalse(parent.backuped)
 
-        lr = tree.inc_lock_ref(parent)
+        lr = tree.inc_lock_ref(parent.id)
         try:
             evict_tokens = len(leaf_seq) - len(base)
             tree.evict(EvictParams(num_tokens=evict_tokens))
         finally:
             tree.dec_lock_ref(
-                parent,
+                parent.id,
                 DecLockRefParams(
                     swa_uuid_for_lock=getattr(lr, "swa_uuid_for_lock", None)
                 ),

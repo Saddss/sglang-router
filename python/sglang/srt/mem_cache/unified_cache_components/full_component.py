@@ -185,7 +185,7 @@ class FullComponent(TreeComponent):
             if cd.host_value is None:
                 return result
             cd.host_lock_ref += 1
-            self.cache._update_evictable_leaf_sets(node)
+            self.cache.tree_core._update_evictable_leaf_sets(node)
             return result
 
         root = self.cache.root_node
@@ -226,7 +226,7 @@ class FullComponent(TreeComponent):
             if cd.host_value is None or cd.host_lock_ref == 0:
                 return
             cd.host_lock_ref -= 1
-            self.cache._update_evictable_leaf_sets(node)
+            self.cache.tree_core._update_evictable_leaf_sets(node)
             return
 
         root = self.cache.root_node
@@ -246,7 +246,7 @@ class FullComponent(TreeComponent):
                 self.cache.component_protected_size_[ct] -= key_len
             cd.lock_ref -= 1
             if cd.lock_ref == 0:
-                self.cache._update_evictable_leaf_sets(cur)
+                self.cache.tree_core._update_evictable_leaf_sets(cur)
             cur = cur.parent
 
     # ---- HiCache Hooks ----
@@ -315,7 +315,7 @@ class FullComponent(TreeComponent):
 
         elif phase == CacheTransferPhase.LOAD_BACK:
             if not transfers or transfers[0].device_indices is None:
-                self.cache._update_evictable_leaf_sets(node)
+                self.cache.tree_core._update_evictable_leaf_sets(node)
                 return
 
             xfer = transfers[0]
@@ -328,6 +328,6 @@ class FullComponent(TreeComponent):
                 offset += n_len
                 # Full uses leaf sets, not LRU
                 self.cache.component_evictable_size_[ct] += n_len
-                self.cache._update_evictable_leaf_sets(n)
+                self.cache.tree_core._update_evictable_leaf_sets(n)
 
-            self.cache._update_evictable_leaf_sets(node)
+            self.cache.tree_core._update_evictable_leaf_sets(node)

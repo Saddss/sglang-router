@@ -2,23 +2,24 @@
 structure, per-node values, the LRU(s), and bookkeeping. The Controller drives a
 TreeCore exclusively through this surface, so an alternative implementation (e.g.
 a Rust TreeCore) can satisfy it without subclassing the Python tree.
-
-The surface starts minimal -- only ``reset()``, the one Controller-driven tree
-method ``RadixTreeCore`` implements today -- and grows as the tree operations
-(match/insert/evict, the locks, the size accessors, ...) migrate onto the
-TreeCore.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
+
+# Tree node id -- the node handle used outside the TreeCore. The concrete tree
+# node is a TreeCore-internal type.
+NodeId = int
 
 if TYPE_CHECKING:
-    from sglang.srt.mem_cache.unified_cache.radix_tree_core import (
-        NodeId,
-        UnifiedTreeNode,
+    from sglang.srt.mem_cache.base_prefix_cache import (
+        DecLockRefParams,
+        DecLockRefResult,
+        IncLockRefResult,
     )
+    from sglang.srt.mem_cache.unified_cache.radix_tree_core import UnifiedTreeNode
 
 
 class RadixTreeCoreInterface(ABC):
@@ -32,11 +33,45 @@ class RadixTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
-    def node_by_id(self, node_id: "NodeId") -> "UnifiedTreeNode":
+    def node_by_id(self, node_id: NodeId) -> UnifiedTreeNode:
         """Resolve a NodeId -- the tree-node identity the Controller passes
         across the boundary (e.g. MatchResult fields, lock-ref args) -- back to
         its tree node.
 
         TODO(Jialin): Remove after the Unified Radix Cache split.
         """
+        ...
+
+    @abstractmethod
+    def inc_lock_ref(self, node_id: NodeId) -> IncLockRefResult:
+        """Bump the reference count on a node's component locks."""
+        ...
+
+    @abstractmethod
+    def dec_lock_ref(
+        self,
+        node_id: NodeId,
+        params: Optional[DecLockRefParams] = None,
+        skip_swa: bool = False,
+    ) -> DecLockRefResult:
+        """Decrease the reference count on a node's component locks."""
+        ...
+
+    @abstractmethod
+    def dec_swa_lock_only(
+        self, node_id: NodeId, swa_uuid_for_lock: Optional[int] = None
+    ) -> None:
+        """Decrease only the SWA (and lower-priority co-located) reference counts."""
+        ...
+
+    @abstractmethod
+    def inc_host_lock_ref(self, node_id: NodeId) -> IncLockRefResult:
+        """Bump the reference count on a node's host-side component locks."""
+        ...
+
+    @abstractmethod
+    def dec_host_lock_ref(
+        self, node_id: NodeId, params: Optional[DecLockRefParams] = None
+    ) -> DecLockRefResult:
+        """Decrease the reference count on a node's host-side component locks."""
         ...

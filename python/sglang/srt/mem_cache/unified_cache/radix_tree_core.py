@@ -25,9 +25,15 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
-from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+from sglang.srt.mem_cache.base_prefix_cache import (
+    DecLockRefParams,
+    DecLockRefResult,
+    IncLockRefResult,
+    MatchResult,
+)
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.radix_tree_core_interface import (
+    NodeId,
     RadixTreeCoreInterface,
 )
 from sglang.srt.mem_cache.unified_cache_components import (
@@ -45,10 +51,6 @@ from sglang.srt.mem_cache.utils import get_eviction_strategy
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-
-
-# Only expose NodeId (== UnifiedTreeNode.id) outside the TreeCore.
-NodeId = int
 
 
 class UnifiedTreeNode:
@@ -263,7 +265,7 @@ class RadixTreeCore(RadixTreeCoreInterface):
 
     def __init__(
         self,
-        params: "CacheInitParams",
+        params: CacheInitParams,
     ):
         self.page_size = params.page_size
         self.is_eagle = params.is_eagle
@@ -310,6 +312,113 @@ class RadixTreeCore(RadixTreeCoreInterface):
         TODO(Jialin): Make TreeCore-internal after the Unified Radix Cache split.
         """
         return self._node_arena[node_id]
+
+    def inc_lock_ref(self, node_id: NodeId) -> IncLockRefResult:
+        node = self.node_by_id(node_id)
+        result = IncLockRefResult()
+        for component in self._components_tuple:
+            result = component.acquire_component_lock(node=node, result=result)
+        self._update_evictable_leaf_sets(node)
+        return result
+
+    def dec_lock_ref(
+        self,
+        node_id: NodeId,
+        params: Optional[DecLockRefParams] = None,
+        skip_swa: bool = False,
+    ) -> DecLockRefResult:
+        node = self.node_by_id(node_id)
+        for component in self._components_tuple:
+            if skip_swa and component.component_type == ComponentType.SWA:
+                continue
+            component.release_component_lock(node=node, params=params)
+        self._update_evictable_leaf_sets(node)
+        # TODO: delta is not aggregated from components; no caller uses it yet.
+        return DecLockRefResult()
+
+    def dec_swa_lock_only(
+        self,
+        node_id: NodeId,
+        swa_uuid_for_lock: Optional[int] = None,
+    ) -> None:
+        """Early-release the SWA portion of a request's tree lock, plus any
+        strictly-lower-priority locks (e.g. Mamba) co-located on the node."""
+        node = self.node_by_id(node_id)
+        swa_component = self.components.get(ComponentType.SWA)
+        if swa_component is None:
+            return
+        swa_component.release_window_lock(node, swa_uuid_for_lock)
+
+        # Drop strictly-lower-priority locks (e.g. Mamba) co-located on the node.
+        swa_priority = swa_component.eviction_priority(is_leaf=False)
+        dec_params = DecLockRefParams(swa_uuid_for_lock=swa_uuid_for_lock)
+        for comp in self._components_tuple:
+            if comp.eviction_priority(is_leaf=False) < swa_priority:
+                comp.release_component_lock(node, dec_params)
+
+    def inc_host_lock_ref(self, node_id: NodeId) -> IncLockRefResult:
+        node = self.node_by_id(node_id)
+        result = IncLockRefResult()
+        for component in self._components_tuple:
+            result = component.acquire_component_lock(
+                node=node, result=result, lock_host=True
+            )
+        self._update_evictable_leaf_sets(node)
+        return result
+
+    def dec_host_lock_ref(
+        self, node_id: NodeId, params: Optional[DecLockRefParams] = None
+    ) -> DecLockRefResult:
+        node = self.node_by_id(node_id)
+        for component in self._components_tuple:
+            component.release_component_lock(node=node, params=params, lock_host=True)
+        self._update_evictable_leaf_sets(node)
+        return DecLockRefResult()
+
+    def _is_device_leaf(self, node: UnifiedTreeNode) -> bool:
+        """D-leaf: Full device value present, no child with Full KV on device,
+        unlocked, not root.
+
+        Only the Full (base) component is required; auxiliary components
+        (Mamba, SWA) are not mandatory for D-leaf membership."""
+        ct = BASE_COMPONENT_TYPE
+        if node is self.root_node or node.evicted:
+            return False
+        if any(cd.lock_ref > 0 for cd in node.component_data):
+            return False
+        if any(
+            child.component_data[ct].value is not None
+            for child in node.children.values()
+        ):
+            return False
+        return True
+
+    def _is_host_leaf(self, node: UnifiedTreeNode) -> bool:
+        """H-leaf: evicted, Full host value present, no children, unlocked, not root.
+
+        Only the Full (base) component host_value is required; auxiliary
+        components are not mandatory for H-leaf membership."""
+        if node is self.root_node or not node.evicted:
+            return False
+        if not node.backuped:
+            return False
+        if any(cd.host_lock_ref > 0 for cd in node.component_data):
+            return False
+        if len(node.children) > 0:
+            return False
+        return True
+
+    def _update_evictable_leaf_sets(self, node: UnifiedTreeNode) -> None:
+        """Update both device and host leaf sets for a node."""
+        if self._is_device_leaf(node):
+            self.evictable_device_leaves.add(node)
+        else:
+            self.evictable_device_leaves.discard(node)
+
+        if self._is_host_leaf(node):
+            self.evictable_host_leaves.add(node)
+        else:
+            self.evictable_host_leaves.discard(node)
 
     def reset(self) -> None:
         """Rebuild the root, LRUs, sizes, evictable-leaf sets, and the empty
