@@ -81,15 +81,15 @@ logger = logging.getLogger(__name__)
 class _OngoingWriteThrough(NamedTuple):
     """Tracks an in-flight D→H write-through operation."""
 
-    node: UnifiedTreeNode
+    node_id: NodeId
     lock_params: Optional[DecLockRefParams]
-    publish_nodes: list[UnifiedTreeNode]
+    publish_node_ids: list[NodeId]
 
 
 class _OngoingLoadBack(NamedTuple):
     """Tracks an in-flight H→D load-back operation."""
 
-    node: UnifiedTreeNode
+    node_id: NodeId
     lock_params: DecLockRefParams
     host_lock_params: DecLockRefParams
 
@@ -97,7 +97,7 @@ class _OngoingLoadBack(NamedTuple):
 class _OngoingPrefetch(NamedTuple):
     """Tracks an in-flight storage→host prefetch operation."""
 
-    anchor_node: UnifiedTreeNode
+    anchor_node_id: NodeId
     prefetch_key: RadixKey
     host_indices: torch.Tensor
     operation: PrefetchOperation
@@ -262,7 +262,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[str, int] = {}
         self.ongoing_prefetch: dict[str, _OngoingPrefetch] = {}
-        self.ongoing_backup: dict[int, tuple[UnifiedTreeNode, DecLockRefParams]] = {}
+        self.ongoing_backup: dict[int, tuple[NodeId, DecLockRefParams]] = {}
 
         if self.cache_controller is not None:
             self.cache_controller.reset()
@@ -1328,7 +1328,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
     ) -> None:
         node.write_through_pending_id = node.id
         self.ongoing_write_through[node.id] = _OngoingWriteThrough(
-            node, lock_params, [node]
+            node.id, lock_params, [node.id]
         )
 
     def _replace_pending_write_through_node(
@@ -1342,15 +1342,16 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         if pending is None:
             return
 
-        lock_node, lock_params, publish_nodes = pending
-        updated_nodes = []
+        lock_node_id, lock_params, publish_node_ids = pending
+        new_node_ids = [n.id for n in new_nodes]
+        updated_node_ids = []
         replaced = False
-        for node in publish_nodes:
-            if node is old_node:
-                updated_nodes.extend(new_nodes)
+        for node_id in publish_node_ids:
+            if node_id == old_node.id:
+                updated_node_ids.extend(new_node_ids)
                 replaced = True
             else:
-                updated_nodes.append(node)
+                updated_node_ids.append(node_id)
 
         if not replaced:
             return
@@ -1358,19 +1359,22 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         for node in new_nodes:
             node.write_through_pending_id = ack_id
         self.ongoing_write_through[ack_id] = _OngoingWriteThrough(
-            lock_node,
+            lock_node_id,
             lock_params,
-            updated_nodes,
+            updated_node_ids,
         )
 
     def _finish_write_through_ack(self, ack_id: int) -> None:
-        lock_node, lock_params, publish_nodes = self.ongoing_write_through.pop(ack_id)
+        lock_node_id, lock_params, publish_node_ids = self.ongoing_write_through.pop(
+            ack_id
+        )
+        publish_nodes = [self.resolve_node_handle(nid) for nid in publish_node_ids]
         for node in publish_nodes:
             if node.write_through_pending_id == ack_id:
                 node.write_through_pending_id = None
             self._record_store_event(node, medium=StorageMedium.CPU)
         if lock_params is not None:
-            self.dec_lock_ref(lock_node.id, lock_params)
+            self.dec_lock_ref(lock_node_id, lock_params)
         if self.enable_storage:
             # Back up each fragment: after a split, lock_node only holds the
             # suffix; the prefix fragment must be persisted as well.
@@ -1467,7 +1471,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         self.tree_core._update_evictable_leaf_sets(best_match_node)
         self.ongoing_load_back[best_match_node.id] = _OngoingLoadBack(
-            best_match_node,
+            best_match_node.id,
             self.inc_lock_ref(best_match_node.id).to_dec_params(),
             host_anchor_params,
         )
@@ -1586,7 +1590,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             extra_pools=aux_xfers or None,
         )
         self.ongoing_backup[operation_id] = (
-            node,
+            node.id,
             self.inc_host_lock_ref(node.id).to_dec_params(),
         )
 
@@ -1674,7 +1678,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             extra_pools=aux_xfers or None,
         )
         self.ongoing_prefetch[req_id] = _OngoingPrefetch(
-            last_host_node,
+            last_host_node.id,
             prefetch_key,
             host_indices,
             operation,
@@ -1731,13 +1735,14 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             return True
 
         (
-            last_host_node,
+            last_host_node_id,
             prefetch_key,
             host_indices,
             operation,
             anchor_lock_params,
             comp_xfers,
         ) = self.ongoing_prefetch[req_id]
+        last_host_node = self.resolve_node_handle(last_host_node_id)
         if operation.host_indices is None:
             return True
         if not self.can_terminate_prefetch(operation):
@@ -1821,7 +1826,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             return
 
         (
-            last_host_node,
+            last_host_node_id,
             prefetch_key,
             host_indices,
             operation,
@@ -1833,7 +1838,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         completed_tokens, _ = self.cache_controller.terminate_prefetch(operation)
         self._barrier_attn_groups()
-        self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
+        self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
         del self.ongoing_prefetch[rid]
         self.cache_controller.append_host_mem_release(
             host_indices=host_indices[:completed_tokens],
@@ -1869,7 +1874,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                     continue
                 drained += 1
                 (
-                    last_host_node,
+                    last_host_node_id,
                     prefetch_key,
                     _host_indices,
                     _operation,
@@ -1879,7 +1884,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 cc.append_host_mem_release(
                     extra_pools=[x for xfers in comp_xfers.values() for x in xfers]
                 )
-                self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
+                self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
                 cc.prefetch_tokens_occupied -= len(prefetch_key)
                 if cc.prefetch_tokens_occupied < 0:
                     cc.prefetch_tokens_occupied = 0
@@ -1891,8 +1896,8 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 drained += 1
                 entry = self.ongoing_backup.pop(operation.id, None)
                 if entry is not None:
-                    node, lock_params = entry
-                    self.dec_host_lock_ref(node.id, lock_params)
+                    node_id, lock_params = entry
+                    self.dec_host_lock_ref(node_id, lock_params)
                 if (
                     log_metrics
                     and self.enable_storage_metrics
@@ -2120,9 +2125,11 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             _, finish_event, ack_list = cc.ack_load_queue.pop(0)
             finish_event.synchronize()
             for ack_id in ack_list:
-                node, lock_params, host_lock_params = self.ongoing_load_back.pop(ack_id)
-                self.dec_lock_ref(node.id, lock_params)
-                self.dec_host_lock_ref(node.id, host_lock_params)
+                node_id, lock_params, host_lock_params = self.ongoing_load_back.pop(
+                    ack_id
+                )
+                self.dec_lock_ref(node_id, lock_params)
+                self.dec_host_lock_ref(node_id, host_lock_params)
             finish_count -= 1
 
     # ---- HiCache: Scheduler Entry Points ----
@@ -2518,14 +2525,16 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 )
 
         # ── PART 5: Ongoing Operations ──
-        for nid, (n, _, _) in self.ongoing_write_through.items():
+        for nid, (lock_node_id, _, _) in self.ongoing_write_through.items():
+            n = self.resolve_node_handle(lock_node_id)
             if n not in all_node_set:
                 E(f"[Ongoing] write_through node {nid} not in tree")
             elif n.component_data[FCT].lock_ref <= 0:
                 E(
                     f"[Ongoing] write_through node {nid} lock_ref={n.component_data[FCT].lock_ref}"
                 )
-        for nid, (n, _, _) in self.ongoing_load_back.items():
+        for nid, (node_id, _, _) in self.ongoing_load_back.items():
+            n = self.resolve_node_handle(node_id)
             if n not in all_node_set:
                 E(f"[Ongoing] load_back node {nid} not in tree")
             elif n.component_data[FCT].lock_ref <= 0:
