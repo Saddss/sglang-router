@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 # re-exported here because other modules and tests import them from this module.
 from sglang.srt.mem_cache.unified_cache.radix_tree_core import (  # noqa: F401
     COMPONENT_REGISTRY,
+    NodeId,
     RadixTreeCore,
     UnifiedLRUList,
     UnifiedTreeNode,
@@ -368,6 +369,16 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             best_match_device_value_len,
         )
 
+    def resolve_node_handle(self, node_handle):
+        """Look up the node object from its NodeId.
+
+        TODO(Jialin): Remove after the Unified Radix Cache split.
+        """
+        if isinstance(node_handle, int):
+            return self.tree_core.node_by_id(node_handle)
+        # Internal callers (and the session sentinel / None) pass a non-int through.
+        return node_handle
+
     def insert(self, params: InsertParams) -> InsertResult:
         if self.disable:
             return InsertResult(prefix_len=0)
@@ -406,12 +417,13 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             mamba_num_evicted=tracker.get(ComponentType.MAMBA, 0),
         )
 
-    def inc_lock_ref(self, node: Any) -> IncLockRefResult:
-        result = self.session.try_inc_lock_ref(node)
+    def inc_lock_ref(self, node_id: NodeId) -> IncLockRefResult:
+        result = self.session.try_inc_lock_ref(node_id)
         if result is not None:
             return result
         if self.disable:
             return IncLockRefResult()
+        node = self.resolve_node_handle(node_id)
         result = IncLockRefResult()
         for component in self.tree_core._components_tuple:
             result = component.acquire_component_lock(node=node, result=result)
@@ -421,15 +433,16 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
     def dec_lock_ref(
         self,
-        node: Any,
+        node_id: NodeId,
         params: Optional[DecLockRefParams] = None,
         skip_swa: bool = False,
     ) -> DecLockRefResult:
-        result = self.session.try_dec_lock_ref(node, params)
+        result = self.session.try_dec_lock_ref(node_id, params)
         if result is not None:
             return result
         if self.disable:
             return DecLockRefResult()
+        node = self.resolve_node_handle(node_id)
         for component in self.tree_core._components_tuple:
             if skip_swa and component.component_type == ComponentType.SWA:
                 continue
@@ -441,7 +454,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
     def dec_swa_lock_only(
         self,
-        node: UnifiedTreeNode,
+        node_id: NodeId,
         swa_uuid_for_lock: Optional[int] = None,
     ) -> None:
         """Early-release the SWA portion of a request's tree lock, plus any
@@ -449,6 +462,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         """
         if self.disable:
             return
+        node = self.resolve_node_handle(node_id)
         swa_component = self.components.get(ComponentType.SWA)
         if swa_component is None:
             return
@@ -461,9 +475,10 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             if comp.eviction_priority(is_leaf=False) < swa_priority:
                 comp.release_component_lock(node, dec_params)
 
-    def inc_host_lock_ref(self, node: Any) -> IncLockRefResult:
+    def inc_host_lock_ref(self, node_id: NodeId) -> IncLockRefResult:
         if self.disable:
             return IncLockRefResult()
+        node = self.resolve_node_handle(node_id)
         result = IncLockRefResult()
         for component in self.tree_core._components_tuple:
             result = component.acquire_component_lock(
@@ -474,10 +489,11 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         return result
 
     def dec_host_lock_ref(
-        self, node: Any, params: Optional[DecLockRefParams] = None
+        self, node_id: NodeId, params: Optional[DecLockRefParams] = None
     ) -> DecLockRefResult:
         if self.disable:
             return DecLockRefResult()
+        node = self.resolve_node_handle(node_id)
         for component in self.tree_core._components_tuple:
             component.release_component_lock(node=node, params=params, lock_host=True)
 
@@ -792,12 +808,17 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 value_chunks=value,
                 best_value_len=best_match_device_value_len,
             )
-        return result
+        # Expose only NodeIds outside TreeCore.
+        return result._replace(
+            last_device_node=result.last_device_node.id,
+            last_host_node=result.last_host_node.id,
+            best_match_node=result.best_match_node.id,
+        )
 
     def _split_node(
         self, key: RadixKey, child: UnifiedTreeNode, split_len: int
     ) -> UnifiedTreeNode:
-        new_node = UnifiedTreeNode(self.tree_components, priority=child.priority)
+        new_node = self.tree_core._new_node(priority=child.priority)
         new_node.children = {key[split_len:].child_key(self.page_size): child}
         new_node.parent = child.parent
         new_node.key = child.key[:split_len]
@@ -846,7 +867,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         value: torch.Tensor,
         priority: int = 0,
     ) -> UnifiedTreeNode:
-        new_node = UnifiedTreeNode(self.tree_components, priority=priority)
+        new_node = self.tree_core._new_node(priority=priority)
         new_node.parent = parent
         new_node.key = key
         new_node.component_data[BASE_COMPONENT_TYPE].value = value.clone()
@@ -1025,7 +1046,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 result.inserted_host_node = node
             return result
 
-        new_node = UnifiedTreeNode(self.tree_components, priority=node.priority)
+        new_node = self.tree_core._new_node(priority=node.priority)
         new_node.parent = node
         new_node.key = key
         new_node.hash_value = hash_value
@@ -1094,6 +1115,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
         key = node.key.child_key(self.page_size)
         v = node.parent.children.pop(key, None)
         assert v == node
+        self.tree_core._unregister_node(node)
 
     def _evict_component_and_detach_lru(
         self,
@@ -2194,14 +2216,18 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
     def init_load_back(
         self,
         params: InitLoadBackParams,
-    ) -> tuple[torch.Tensor, UnifiedTreeNode]:
+    ) -> tuple[torch.Tensor, NodeId]:
         """Prepare KV cache loading from host to device.
         Returns (device_indices, last_node) tuple."""
-        best_match_node = params.best_match_node
+        best_match_node_id = params.best_match_node
+        best_match_node = self.resolve_node_handle(best_match_node_id)
         mem_quota = params.mem_quota
         req = params.req
         assert req is not None
-        last_best_match_device_node = req.last_node
+        last_best_match_device_node_id = req.last_node
+        last_best_match_device_node = self.resolve_node_handle(
+            last_best_match_device_node_id
+        )
 
         def _collect_new_prefix_indices() -> torch.Tensor:
             prefix_chunks: list[torch.Tensor] = []
@@ -2229,7 +2255,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 if new_indices.numel() == 0:
                     return (
                         self.tree_core._empty_match_result.device_indices,
-                        last_best_match_device_node,
+                        last_best_match_device_node_id,
                     )
 
                 logger.debug(
@@ -2237,11 +2263,11 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                     len(new_indices),
                     best_match_node.id,
                 )
-                return new_indices, best_match_node
+                return new_indices, best_match_node_id
 
         return (
             self.tree_core._empty_match_result.device_indices,
-            last_best_match_device_node,
+            last_best_match_device_node_id,
         )
 
     def check_hicache_events(self) -> None:

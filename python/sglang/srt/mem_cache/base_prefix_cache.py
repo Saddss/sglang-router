@@ -75,7 +75,6 @@ class InsertResult:
 
     prefix_len: int
     total_len: int = 0
-    last_device_node: Any = None
     mamba_exist: bool = False
     inserted_host_node: Any = None
 
@@ -247,6 +246,15 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def supports_fast_match_prefix(self) -> bool:
         return False
 
+    def resolve_node_handle(self, node_handle: Any) -> Any:
+        """Map a node handle to its node -- e.g. UnifiedRadixCache looks up the
+        node object from its NodeId. Temporary API for the Unified Radix Cache
+        split migration.
+
+        TODO(Jialin): Remove after the Unified Radix Cache split.
+        """
+        return node_handle
+
     @abstractmethod
     def cache_finished_req(self, req: Req, is_insert: bool = True, **kwargs):
         pass
@@ -335,9 +343,6 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         return False
 
     def release_session(self, session_id: str) -> None:
-        pass
-
-    def release_radix_session(self, session_id: str) -> None:
         pass
 
     def session_held_tokens(self, active_pool_idxs: Optional[set] = None) -> int:

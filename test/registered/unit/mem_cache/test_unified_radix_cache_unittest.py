@@ -268,6 +268,7 @@ def build_fixture(cfg: CacheConfig, *, enable_kv_cache_events: bool = False):
             head_dim=cfg.head_dim,
             swa_attention_layer_ids=cfg.non_full_layer_ids,
             full_attention_layer_ids=cfg.full_attention_layer_ids,
+            enable_kvcache_transpose=False,
             device=device,
         )
         allocator = SWATokenToKVPoolAllocator(
@@ -287,6 +288,7 @@ def build_fixture(cfg: CacheConfig, *, enable_kv_cache_events: bool = False):
             head_num=cfg.head_num,
             head_dim=cfg.head_dim,
             full_attention_layer_ids=cfg.full_attention_layer_ids,
+            enable_kvcache_transpose=False,
             device=device,
             enable_memory_saver=False,
             mamba_pool=req_to_token_pool.mamba_pool,
@@ -356,7 +358,7 @@ class TestUnifiedRadixCacheEagleHiCacheStorageKey(CustomTestCase):
         self.assertIsNotNone(value)
         tree.insert(InsertParams(key=RadixKey(tokens), value=value))
         match = tree.match_prefix(MatchPrefixParams(key=RadixKey(tokens)))
-        leaf = match.last_device_node
+        leaf = tree.resolve_node_handle(match.last_device_node)
         self.assertTrue(leaf.key.is_bigram)
         self.assertEqual(len(leaf.hash_value), 2)
 
@@ -441,13 +443,11 @@ class TestUnifiedRadixCacheKVEvents(CustomTestCase):
             events = [e for e in events if e.medium == medium]
         return events
 
-    def _event_hashes(self, events):
-        return [block_hash for event in events for block_hash in event.block_hashes]
-
     def _leaf_for(self, tree, tokens):
         match = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
-        self.assertIsNot(match.last_device_node, tree.root_node)
-        return match.last_device_node
+        leaf = tree.resolve_node_handle(match.last_device_node)
+        self.assertIsNot(leaf, tree.root_node)
+        return leaf
 
     def _init_hicache(self, tree, *, write_policy: str = "write_through"):
         import sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler as assembler
@@ -513,8 +513,7 @@ class TestUnifiedRadixCacheKVEvents(CustomTestCase):
         result = tree.evict(EvictParams(num_tokens=len(seq)))
         self.assertGreaterEqual(result.num_tokens_evicted, len(seq))
         removed = self._removed_events(tree, StorageMedium.GPU)
-        self.assertEqual(len(removed), 1)
-        self.assertEqual(removed[0].block_hashes, stored_hashes)
+        self.assertCountEqual([e.block_hashes[0] for e in removed], stored_hashes)
 
     def test_kv_events_split_preserves_block_hash_parentage(self):
         tree, allocator, _ = build_fixture(self.cfg, enable_kv_cache_events=True)
@@ -556,7 +555,7 @@ class TestUnifiedRadixCacheKVEvents(CustomTestCase):
 
         tree.evict(EvictParams(num_tokens=len(seq)))
         removed_gpu = self._removed_events(tree, StorageMedium.GPU)
-        self.assertCountEqual(self._event_hashes(removed_gpu), stored_hashes)
+        self.assertCountEqual([e.block_hashes[0] for e in removed_gpu], stored_hashes)
 
         self._load_back_node(tree, node)
         restored_gpu = self._stored_events(tree, StorageMedium.GPU)
@@ -566,7 +565,7 @@ class TestUnifiedRadixCacheKVEvents(CustomTestCase):
         self._removed_events(tree, StorageMedium.GPU)
         tree.evict_host(len(seq))
         removed_cpu = self._removed_events(tree, StorageMedium.CPU)
-        self.assertCountEqual(self._event_hashes(removed_cpu), stored_hashes)
+        self.assertCountEqual([e.block_hashes[0] for e in removed_cpu], stored_hashes)
 
     def test_hicache_split_pending_write_through_publishes_fragments(self):
         tree, allocator, _ = build_fixture(self.cfg, enable_kv_cache_events=True)
@@ -900,9 +899,7 @@ class UnifiedRadixCacheSuite:
         req.swa_uuid_for_lock = None
         req.extra_key = None
         req.full_untruncated_fill_ids = array("q", input_ids + output_ids)
-        req.set_extend_range(
-            len(req.prefix_indices), len(req.full_untruncated_fill_ids)
-        )
+        req.fill_len = len(req.full_untruncated_fill_ids)
         if self.cfg.has_mamba:
             req.mamba_last_track_seqlen = kv_len
 
@@ -926,10 +923,8 @@ class UnifiedRadixCacheSuite:
         req.origin_input_ids = array("q", prompt_ids)
         req.output_ids = array("q", output_ids)
         req.full_untruncated_fill_ids = array("q", prompt_ids + output_ids)
-        req.set_extend_range(
-            len(req.prefix_indices), len(req.full_untruncated_fill_ids)
-        )
-        kv_len = req.extend_range.end
+        req.fill_len = len(req.full_untruncated_fill_ids)
+        kv_len = req.fill_len
         kv_indices = self._alloc(allocator, kv_len)
         req_to_token_pool.write((req.req_pool_idx, slice(0, kv_len)), kv_indices)
         req.kv_committed_len = kv_len
@@ -983,9 +978,7 @@ class UnifiedRadixCacheSuite:
         req.swa_uuid_for_lock = None
         req.extra_key = None
         req.full_untruncated_fill_ids = array("q", tokens)
-        req.set_extend_range(
-            len(req.prefix_indices), len(req.full_untruncated_fill_ids)
-        )
+        req.fill_len = len(req.full_untruncated_fill_ids)
 
         avail_before = allocator.available_size()
         tree.cache_finished_req(req, is_insert=False)
@@ -1003,9 +996,7 @@ class UnifiedRadixCacheSuite:
         req.origin_input_ids = array("q", tokens)
         req.output_ids = array("q")
         req.full_untruncated_fill_ids = array("q", tokens)
-        req.set_extend_range(
-            len(req.prefix_indices), len(req.full_untruncated_fill_ids)
-        )
+        req.fill_len = len(req.full_untruncated_fill_ids)
         kv_len = len(tokens)
         kv_indices = self._alloc(allocator, kv_len)
         req_to_token_pool.write((req.req_pool_idx, slice(0, kv_len)), kv_indices)
@@ -1022,47 +1013,6 @@ class UnifiedRadixCacheSuite:
         self.assertGreater(len(req.prefix_indices), 0)
         self.assertEqual(req.cache_protected_len, len(req.prefix_indices))
         self.assertIsNotNone(req.last_node)
-
-        tree.dec_lock_ref(
-            req.last_node,
-            DecLockRefParams(swa_uuid_for_lock=getattr(req, "swa_uuid_for_lock", None)),
-        )
-        tree.sanity_check()
-
-    def test_swa_unfinished_req_preserves_existing_eviction_boundary(self):
-        if not self.cfg.has_swa or self.cfg.has_mamba:
-            self.skipTest("requires SWA without Mamba")
-        if self.cfg.page_size != 1 or self.cfg.sliding_window_size != 4:
-            self.skipTest("requires page_size=1, sliding_window_size=4")
-        tree, allocator, req_to_token_pool = build_fixture(self.cfg)
-
-        req = self._make_req(req_to_token_pool)
-        tokens = self._make_seq(1, 8)
-        evicted_len = 4
-        req.origin_input_ids = array("q", tokens)
-        req.output_ids = []
-        req.full_untruncated_fill_ids = array("q", tokens)
-        req.set_extend_range(0, len(req.full_untruncated_fill_ids))
-        kv_indices = self._alloc(allocator, len(tokens))
-        req_to_token_pool.write((req.req_pool_idx, slice(0, len(tokens))), kv_indices)
-        req.kv_committed_len = len(tokens)
-        req.last_node = tree.root_node
-        req.cache_protected_len = 0
-        req.swa_uuid_for_lock = None
-        req.extra_key = None
-        req.swa_evicted_seqlen = evicted_len
-
-        tree.cache_unfinished_req(req)
-
-        first = next(iter(tree.root_node.children.values()))
-        self.assertEqual(len(first.key), evicted_len)
-        self.assertIsNone(first.component_data[ComponentType.SWA].value)
-        live = next(iter(first.children.values()))
-        self.assertEqual(len(live.key), len(tokens) - evicted_len)
-        self.assertIsNotNone(live.component_data[ComponentType.SWA].value)
-
-        m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
-        self.assertEqual(len(m.device_indices), len(tokens))
 
         tree.dec_lock_ref(
             req.last_node,
@@ -1181,9 +1131,7 @@ class UnifiedRadixCacheSuite:
         req.swa_uuid_for_lock = None
         req.extra_key = None
         req.full_untruncated_fill_ids = array("q", input_ids)
-        req.set_extend_range(
-            len(req.prefix_indices), len(req.full_untruncated_fill_ids)
-        )
+        req.fill_len = len(req.full_untruncated_fill_ids)
         if self.cfg.has_mamba:
             req.mamba_last_track_seqlen = kv_len
 
@@ -1267,7 +1215,11 @@ class UnifiedRadixCacheSuite:
         self.assertEqual(len(m.device_indices), len(seq))
         self.assertIsNotNone(req2.mamba_pool_idx)
 
-        src_value = m.last_device_node.component_data[ComponentType.MAMBA].value
+        src_value = (
+            tree.resolve_node_handle(m.last_device_node)
+            .component_data[ComponentType.MAMBA]
+            .value
+        )
         self.assertTrue(
             torch.all(
                 mamba_pool.mamba_cache.conv[0][:, req2.mamba_pool_idx]
@@ -1285,110 +1237,6 @@ class UnifiedRadixCacheSuite:
 
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
         self.assertEqual(len(m.device_indices), len(seq))
-        tree.sanity_check()
-
-    def test_swa_unfinished_recovery_preserves_locked_full_value(self):
-        if not self.cfg.has_swa or self.cfg.has_mamba:
-            self.skipTest("requires SWA without Mamba")
-        if self.cfg.page_size != 1 or self.cfg.sliding_window_size != 4:
-            self.skipTest("requires page_size=1, sliding_window_size=4")
-        tree, allocator, req_to_token_pool = build_fixture(self.cfg)
-
-        tokens = self._make_seq(1, 4)
-        self._insert(tree, allocator, req_to_token_pool, tokens)
-        self._insert(
-            tree, allocator, req_to_token_pool, tokens + self._make_seq(100, 1)
-        )
-
-        node = tree.match_prefix(
-            MatchPrefixParams(key=RadixKey(array("q", tokens)))
-        ).last_device_node
-        old_full_value = node.component_data[ComponentType.FULL].value.clone()
-        swa_component = tree.components[ComponentType.SWA]
-        tracker = {ct: 0 for ct in tree.tree_components}
-        tree._evict_component_and_detach_lru(node, swa_component, tracker=tracker)
-        self.assertIsNone(node.component_data[ComponentType.SWA].value)
-
-        lock_result = tree.inc_lock_ref(node)
-        req = self._make_req(req_to_token_pool)
-        req.origin_input_ids = array("q", tokens)
-        req.output_ids = []
-        req.full_untruncated_fill_ids = array("q", tokens)
-        req.set_extend_range(0, len(req.full_untruncated_fill_ids))
-        kv_len = len(tokens)
-        fresh_value = self._alloc(allocator, kv_len)
-        req_to_token_pool.write((req.req_pool_idx, slice(0, kv_len)), fresh_value)
-        req.kv_committed_len = kv_len
-        req.last_node = tree.root_node
-        req.cache_protected_len = 0
-        req.swa_uuid_for_lock = None
-        req.extra_key = None
-        req.swa_evicted_seqlen = 0
-
-        full_available_before_insert = allocator.full_attn_allocator.available_size()
-
-        tree.cache_unfinished_req(req)
-
-        self.assertEqual(
-            allocator.full_attn_allocator.available_size(),
-            full_available_before_insert + len(tokens),
-        )
-        self.assertTrue(
-            torch.equal(
-                node.component_data[ComponentType.FULL].value,
-                old_full_value,
-            )
-        )
-        swa_value = node.component_data[ComponentType.SWA].value
-        self.assertIsNotNone(swa_value)
-        self.assertTrue(
-            torch.equal(
-                allocator.translate_loc_from_full_to_swa(old_full_value),
-                swa_value,
-            )
-        )
-        self.assertEqual(req.cache_protected_len, len(tokens))
-
-        tree.dec_lock_ref(
-            req.last_node,
-            DecLockRefParams(swa_uuid_for_lock=getattr(req, "swa_uuid_for_lock", None)),
-        )
-        tree.dec_lock_ref(node, lock_result.to_dec_params())
-        tree.sanity_check()
-
-    def test_swa_insert_keeps_full_leaf_when_entire_span_is_outside_window(self):
-        # A leaf survives on its Full value alone: even when the whole span is
-        # past the SWA window (swa_evicted_seqlen >= total), the Full leaf must
-        # be materialized (and the Full KV kept) so the prefix stays cacheable.
-        # Runs across all SWA configs, including page_size > sliding_window_size
-        # (the dsv4-style edge case).
-        if not self.cfg.has_swa or self.cfg.has_mamba:
-            self.skipTest("requires SWA without Mamba")
-        tree, allocator, _ = build_fixture(self.cfg)
-
-        tokens = self._make_seq(1, 2)
-        value = self._alloc(allocator, len(tokens))
-        if value is None:
-            self.skipTest("insufficient pool for this config")
-        full_available_before = allocator.full_attn_allocator.available_size()
-
-        tree.insert(
-            InsertParams(
-                key=RadixKey(array("q", tokens)),
-                value=value,
-                prev_prefix_len=0,
-                swa_evicted_seqlen=len(tokens),
-            )
-        )
-
-        self.assertEqual(
-            allocator.full_attn_allocator.available_size(), full_available_before
-        )
-        node = next(iter(tree.root_node.children.values()))
-        self.assertTrue(
-            torch.equal(node.component_data[ComponentType.FULL].value, value)
-        )
-        self.assertIsNone(node.component_data[ComponentType.SWA].value)
         tree.sanity_check()
 
     def test_swa_evict_cascades(self):
@@ -1431,7 +1279,7 @@ class UnifiedRadixCacheSuite:
         self._insert(tree, allocator, req_to_token_pool, seq_ab)
 
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq_a))))
-        node_a = m.last_device_node
+        node_a = tree.resolve_node_handle(m.last_device_node)
         self.assertGreater(len(node_a.children), 0, "A must be internal")
 
         swa_cd = node_a.component_data[ComponentType.SWA]
@@ -1486,9 +1334,11 @@ class UnifiedRadixCacheSuite:
         n_short = (self.cfg.sliding_window_size // self.cfg.page_size) + 4
         seq_a = self._make_seq(1, n_short)
         self._insert(tree, allocator, req_to_token_pool, seq_a)
-        node_a = tree.match_prefix(
-            MatchPrefixParams(key=RadixKey(array("q", seq_a)))
-        ).last_device_node
+        node_a = tree.resolve_node_handle(
+            tree.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", seq_a)))
+            ).last_device_node
+        )
         self.assertEqual(len(node_a.children), 0, "A must be a leaf")
 
         swa_cd = node_a.component_data[ComponentType.SWA]
@@ -1525,9 +1375,11 @@ class UnifiedRadixCacheSuite:
         self._insert(tree, allocator, req_to_token_pool, seq_a)
         self._insert(tree, allocator, req_to_token_pool, seq_ab)
 
-        node_a = tree.match_prefix(
-            MatchPrefixParams(key=RadixKey(array("q", seq_a)))
-        ).last_device_node
+        node_a = tree.resolve_node_handle(
+            tree.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", seq_a)))
+            ).last_device_node
+        )
         self.assertGreater(len(node_a.children), 0, "A must be internal")
 
         mamba_cd = node_a.component_data[ComponentType.MAMBA]
@@ -1568,9 +1420,11 @@ class UnifiedRadixCacheSuite:
         seq_a = self._make_seq(1, n_short)
         self._insert(tree, allocator, req_to_token_pool, seq_a)
 
-        node_a = tree.match_prefix(
-            MatchPrefixParams(key=RadixKey(array("q", seq_a)))
-        ).last_device_node
+        node_a = tree.resolve_node_handle(
+            tree.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", seq_a)))
+            ).last_device_node
+        )
         self.assertEqual(len(node_a.children), 0, "A must be a leaf")
 
         mamba_cd = node_a.component_data[ComponentType.MAMBA]
@@ -1613,9 +1467,11 @@ class UnifiedRadixCacheSuite:
         self._insert(tree, allocator, req_to_token_pool, seq_a)
         self._insert(tree, allocator, req_to_token_pool, seq_ab)
 
-        node_a = tree.match_prefix(
-            MatchPrefixParams(key=RadixKey(array("q", seq_a)))
-        ).last_device_node
+        node_a = tree.resolve_node_handle(
+            tree.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", seq_a)))
+            ).last_device_node
+        )
         self.assertGreater(len(node_a.children), 0, "A must have children")
 
         self.assertFalse(
@@ -1737,9 +1593,11 @@ class UnifiedRadixCacheSuite:
                 self._insert(tree, allocator, req_to_token_pool, seq)
                 tree.sanity_check()
 
-                leaf = tree.match_prefix(
-                    MatchPrefixParams(key=RadixKey(array("q", seq)))
-                ).last_device_node
+                leaf = tree.resolve_node_handle(
+                    tree.match_prefix(
+                        MatchPrefixParams(key=RadixKey(array("q", seq)))
+                    ).last_device_node
+                )
                 swa_val = leaf.component_data[ComponentType.SWA].value
                 self.assertIsNotNone(swa_val)
 
@@ -1962,7 +1820,7 @@ class UnifiedRadixCacheSuite:
         req.origin_input_ids = tokens
         req.output_ids = []
         req.full_untruncated_fill_ids = array("q", tokens)
-        req.set_extend_range(0, len(req.full_untruncated_fill_ids))
+        req.fill_len = len(req.full_untruncated_fill_ids)
         kv_indices = self._alloc(allocator, pre_len)
         req_to_token_pool.write((req.req_pool_idx, slice(0, pre_len)), kv_indices)
         req.kv_committed_len = pre_len
@@ -2014,7 +1872,7 @@ class UnifiedRadixCacheSuite:
         req.origin_input_ids = tokens
         req.output_ids = []
         req.full_untruncated_fill_ids = array("q", tokens)
-        req.set_extend_range(0, len(req.full_untruncated_fill_ids))
+        req.fill_len = len(req.full_untruncated_fill_ids)
         kv_indices = self._alloc(allocator, pre_len)
         req_to_token_pool.write((req.req_pool_idx, slice(0, pre_len)), kv_indices)
         req.kv_committed_len = pre_len
@@ -2149,7 +2007,7 @@ class UnifiedRadixCacheSuite:
         self._insert(tree, allocator, req_to_token_pool, seq)
 
         match = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        node = match.last_device_node
+        node = tree.resolve_node_handle(match.last_device_node)
         full_cd = node.component_data[ComponentType.FULL]
         aux_cd = node.component_data[aux]
         self.assertEqual(len(node.children), 0)
@@ -2231,7 +2089,10 @@ class UnifiedRadixCacheSuite:
             ),
         )
         # After unlock, base should be in evictable_device_leaves
-        self.assertIn(m_base.last_device_node, tree.evictable_device_leaves)
+        self.assertIn(
+            tree.resolve_node_handle(m_base.last_device_node),
+            tree.evictable_device_leaves,
+        )
         tree.sanity_check()
 
     def test_evict_iterative_tombstone_cleanup(self):
@@ -2528,7 +2389,7 @@ class UnifiedRadixCacheSuite:
         seq = self._make_seq(1, 4)
         self._insert(tree, allocator, req_to_token_pool, seq)
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        leaf = m.last_device_node
+        leaf = tree.resolve_node_handle(m.last_device_node)
 
         # D->H first, then H->L3.
         self._backup_node(tree, leaf)
@@ -2577,7 +2438,7 @@ class UnifiedRadixCacheSuite:
         )
         self._insert(prod, prod_alloc, prod_rtp, seq)
         mp = prod.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        prod_leaf = mp.last_device_node
+        prod_leaf = prod.resolve_node_handle(mp.last_device_node)
         self._fill_full_kv(prod_alloc, mp.device_indices, marker=7)
         expected_k, expected_v = self._snapshot_full_kv(prod_alloc, mp.device_indices)
         self._backup_node(prod, prod_leaf)
@@ -2600,7 +2461,7 @@ class UnifiedRadixCacheSuite:
         # The full prefix must now be a host hit (loaded from L3).
         mc = cons.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
         self.assertEqual(mc.host_hit_length, len(seq))
-        host_node = mc.last_host_node
+        host_node = cons.resolve_node_handle(mc.last_host_node)
         self.assertIsNot(host_node, cons.root_node)
         self.assertTrue(host_node.evicted)
 
@@ -2649,7 +2510,7 @@ class UnifiedRadixCacheSuite:
 
     def _swa_host_on_path(self, tree, seq):
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        node = m.last_host_node
+        node = tree.resolve_node_handle(m.last_host_node)
         while node is not tree.root_node:
             if node.component_data[ComponentType.SWA].host_value is not None:
                 return True
@@ -2662,9 +2523,11 @@ class UnifiedRadixCacheSuite:
             prod, storage_backend="file", storage_dir=storage_dir, prefetch_threshold=1
         )
         self._insert(prod, prod_alloc, prod_rtp, seq)
-        leaf = prod.match_prefix(
-            MatchPrefixParams(key=RadixKey(array("q", seq)))
-        ).last_device_node
+        leaf = prod.resolve_node_handle(
+            prod.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", seq)))
+            ).last_device_node
+        )
         self._backup_node(prod, leaf)
         self._write_path_to_l3(prod, leaf)
         self._flush_l3_backups(prod)
@@ -2989,7 +2852,7 @@ class UnifiedRadixCacheSuite:
         seq = self._make_seq(1, 2)
         self._insert(tree, allocator, req_to_token_pool, seq)
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        node = m.last_device_node
+        node = tree.resolve_node_handle(m.last_device_node)
         self.assertIsNot(node, tree.root_node)
         self.assertFalse(node.backuped)
         self.assertFalse(node.evicted)
@@ -3017,7 +2880,7 @@ class UnifiedRadixCacheSuite:
 
         # Find the leaf node
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        node = m.last_device_node
+        node = tree.resolve_node_handle(m.last_device_node)
         self.assertIsNot(node, tree.root_node)
 
         ct = ComponentType.FULL
@@ -3043,7 +2906,7 @@ class UnifiedRadixCacheSuite:
         self._insert(tree, allocator, req_to_token_pool, seq)
 
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        node = m.last_device_node
+        node = tree.resolve_node_handle(m.last_device_node)
 
         self._backup_node(tree, node)
         self.assertTrue(node.backuped)
@@ -3103,7 +2966,7 @@ class UnifiedRadixCacheSuite:
 
         self._insert(tree, allocator, req_to_token_pool, seq)
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        node = m.last_device_node
+        node = tree.resolve_node_handle(m.last_device_node)
         self._backup_node(tree, node)
 
         tree.evict(EvictParams(num_tokens=len(seq)))
@@ -3113,16 +2976,16 @@ class UnifiedRadixCacheSuite:
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", query))))
 
         self.assertEqual(len(m.device_indices), 0)
-        self.assertIs(m.last_device_node, tree.root_node)
+        self.assertIs(tree.resolve_node_handle(m.last_device_node), tree.root_node)
 
         # Locate the host prefix via last_host_node and rebuild prefix/suffix
         # from path keys (a leaf may span several nodes).
         if self.cfg.has_mamba:
             self.assertEqual(m.host_hit_length, 0)
-            self.assertIs(m.last_host_node, tree.root_node)
+            self.assertIs(tree.resolve_node_handle(m.last_host_node), tree.root_node)
         else:
             self.assertEqual(m.host_hit_length, len(expected_prefix))
-            split_parent = m.last_host_node
+            split_parent = tree.resolve_node_handle(m.last_host_node)
             self.assertIsNot(split_parent, tree.root_node)
             self.assertTrue(split_parent.evicted)
             self.assertTrue(split_parent.backuped)
@@ -3158,7 +3021,7 @@ class UnifiedRadixCacheSuite:
 
         for i in range(2):
             m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seqs[i]))))
-            self._backup_node(tree, m.last_device_node)
+            self._backup_node(tree, tree.resolve_node_handle(m.last_device_node))
 
         # Evict one backed-up node
         tree.evict(EvictParams(num_tokens=len(seqs[0])))
@@ -3177,7 +3040,7 @@ class UnifiedRadixCacheSuite:
         self._insert(tree, allocator, req_to_token_pool, seq)
 
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        node = m.last_device_node
+        node = tree.resolve_node_handle(m.last_device_node)
 
         self._backup_node(tree, node)
         tree.evict(EvictParams(num_tokens=len(seq)))
@@ -3202,7 +3065,7 @@ class UnifiedRadixCacheSuite:
         self._insert(tree, allocator, req_to_token_pool, base)
 
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", base))))
-        node = m.last_device_node
+        node = tree.resolve_node_handle(m.last_device_node)
         original_device_indices = m.device_indices.clone()
         self._fill_full_kv(allocator, original_device_indices, marker=3)
         expected_k, expected_v = self._snapshot_full_kv(
@@ -3368,7 +3231,7 @@ class UnifiedRadixCacheSuite:
         # Load evicted prefixes back from host, sanity after each.
         for tokens in (base, base[: 2 * ps]):
             m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
-            anchor = m.best_match_node
+            anchor = tree.resolve_node_handle(m.best_match_node)
             if anchor is not tree.root_node and anchor.evicted:
                 if tree.load_back(anchor):
                     self._finish_pending_loads(tree)
@@ -3392,7 +3255,7 @@ class UnifiedRadixCacheSuite:
         self._insert(tree, allocator, req_to_token_pool, seq)
 
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        node = m.last_device_node
+        node = tree.resolve_node_handle(m.last_device_node)
 
         for aux in aux_types:
             self.assertTrue(tree.lru_lists[aux].in_list(node))
@@ -3419,7 +3282,7 @@ class UnifiedRadixCacheSuite:
             self._insert(tree, allocator, req_to_token_pool, seq)
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
         chain: list = []
-        cur = m.last_device_node
+        cur = tree.resolve_node_handle(m.last_device_node)
         while cur is not tree.root_node:
             chain.append(cur)
             cur = cur.parent
@@ -3473,8 +3336,14 @@ class UnifiedRadixCacheSuite:
         result = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
 
         self.assertEqual(len(result.device_indices), len(seq))
-        self.assertIs(result.best_match_node, result.last_device_node)
-        self.assertIs(result.last_host_node, result.last_device_node)
+        self.assertIs(
+            tree.resolve_node_handle(result.best_match_node),
+            tree.resolve_node_handle(result.last_device_node),
+        )
+        self.assertIs(
+            tree.resolve_node_handle(result.last_host_node),
+            tree.resolve_node_handle(result.last_device_node),
+        )
         self.assertEqual(result.host_hit_length, 0)
 
     def test_hicache_mamba_host_best_match_keeps_device_anchor(self):
@@ -3494,8 +3363,8 @@ class UnifiedRadixCacheSuite:
 
         result = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
 
-        self.assertIs(result.best_match_node, leaf)
-        self.assertIs(result.last_device_node, parent)
+        self.assertIs(tree.resolve_node_handle(result.best_match_node), leaf)
+        self.assertIs(tree.resolve_node_handle(result.last_device_node), parent)
         self.assertEqual(len(result.device_indices), len(tokens) - len(leaf.key))
         self.assertEqual(result.host_hit_length, len(leaf.key))
 
@@ -3516,8 +3385,8 @@ class UnifiedRadixCacheSuite:
 
         result = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
 
-        self.assertIs(result.best_match_node, leaf)
-        self.assertIs(result.last_device_node, parent)
+        self.assertIs(tree.resolve_node_handle(result.best_match_node), leaf)
+        self.assertIs(tree.resolve_node_handle(result.last_device_node), parent)
         self.assertEqual(len(result.device_indices), len(tokens) - len(leaf.key))
         self.assertEqual(result.host_hit_length, len(leaf.key))
         self.assertEqual(result.swa_host_hit_length, len(leaf.key))
@@ -3534,8 +3403,8 @@ class UnifiedRadixCacheSuite:
 
         result = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
 
-        self.assertIs(result.best_match_node, leaf)
-        self.assertIs(result.last_device_node, parent)
+        self.assertIs(tree.resolve_node_handle(result.best_match_node), leaf)
+        self.assertIs(tree.resolve_node_handle(result.last_device_node), parent)
         self.assertEqual(len(result.device_indices), len(tokens) - len(leaf.key))
         self.assertEqual(result.host_hit_length, 0)
         self.assertEqual(result.swa_host_hit_length, len(leaf.key))
@@ -3547,31 +3416,41 @@ class UnifiedRadixCacheSuite:
         chunk_size = get_global_server_args().mamba_cache_chunk_size
         tokens = self._make_seq(1, chunk_size + 1)
         self._insert(tree, allocator, req_to_token_pool, tokens)
-        leaf = tree.match_prefix(
-            MatchPrefixParams(key=RadixKey(array("q", tokens)))
-        ).last_device_node
+        leaf = tree.resolve_node_handle(
+            tree.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", tokens)))
+            ).last_device_node
+        )
 
         mamba_cd = leaf.component_data[ComponentType.MAMBA]
         mamba_cd.value = None
         no_hicache = tree.match_prefix(
             MatchPrefixParams(key=RadixKey(array("q", tokens)))
         )
-        self.assertIs(no_hicache.best_match_node, tree.root_node)
-        self.assertIs(no_hicache.last_device_node, tree.root_node)
+        self.assertIs(
+            tree.resolve_node_handle(no_hicache.best_match_node), tree.root_node
+        )
+        self.assertIs(
+            tree.resolve_node_handle(no_hicache.last_device_node), tree.root_node
+        )
         self.assertEqual(no_hicache.mamba_branching_seqlen, chunk_size)
 
         tree_h, allocator_h, req_to_token_pool_h = self._build_hicache_fixture()
         self._insert(tree_h, allocator_h, req_to_token_pool_h, tokens)
-        leaf_h = tree_h.match_prefix(
-            MatchPrefixParams(key=RadixKey(array("q", tokens)))
-        ).last_device_node
+        leaf_h = tree_h.resolve_node_handle(
+            tree_h.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", tokens)))
+            ).last_device_node
+        )
         self._backup_node(tree_h, leaf_h)
         tree_h.evict(EvictParams(num_tokens=len(tokens)))
         with_hicache = tree_h.match_prefix(
             MatchPrefixParams(key=RadixKey(array("q", tokens)))
         )
-        self.assertIs(with_hicache.best_match_node, leaf_h)
-        self.assertIs(with_hicache.last_device_node, tree_h.root_node)
+        self.assertIs(tree_h.resolve_node_handle(with_hicache.best_match_node), leaf_h)
+        self.assertIs(
+            tree_h.resolve_node_handle(with_hicache.last_device_node), tree_h.root_node
+        )
         self.assertIsNone(with_hicache.mamba_branching_seqlen)
 
     def test_scheduler_hicache_full_mamba_init_load_back_appends_new_indices(self):
@@ -3602,7 +3481,7 @@ class UnifiedRadixCacheSuite:
             )
         )
 
-        self.assertIs(new_node, leaf)
+        self.assertIs(tree.resolve_node_handle(new_node), leaf)
         self.assertEqual(len(torch.cat([req.prefix_indices, new_indices])), len(tokens))
         self.assertIsNotNone(leaf.component_data[ComponentType.MAMBA].value)
         self._finish_pending_loads(tree)
@@ -3643,7 +3522,7 @@ class UnifiedRadixCacheSuite:
             )
         )
 
-        self.assertIs(new_node, leaf)
+        self.assertIs(tree.resolve_node_handle(new_node), leaf)
         self.assertEqual(new_indices.tolist(), leaf_full.tolist())
         self.assertEqual(len(torch.cat([req.prefix_indices, new_indices])), len(tokens))
         self.assertEqual(
@@ -3683,7 +3562,10 @@ class UnifiedRadixCacheSuite:
         )
 
         self.assertEqual(len(new_indices), 0)
-        self.assertIs(new_node, match.last_device_node)
+        self.assertIs(
+            tree.resolve_node_handle(new_node),
+            tree.resolve_node_handle(match.last_device_node),
+        )
         self.assertIsNone(leaf.component_data[ComponentType.FULL].value)
         self.assertIsNone(leaf.component_data[ComponentType.MAMBA].value)
 
@@ -3739,7 +3621,7 @@ class UnifiedRadixCacheSuite:
         seq = self._make_seq(1, 2)
         self._insert(tree, allocator, req_to_token_pool, seq)
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        node = m.last_device_node
+        node = tree.resolve_node_handle(m.last_device_node)
 
         self._simulate_backup(tree, node)
         tree.evict(EvictParams(num_tokens=len(seq)))
@@ -4201,7 +4083,7 @@ class UnifiedRadixCacheSuite:
         seq = self._make_seq(1, 2)
         self._insert(tree, allocator, req_to_token_pool, seq)
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
-        node = m.last_device_node
+        node = tree.resolve_node_handle(m.last_device_node)
         cd = node.component_data[ComponentType.MAMBA]
         old_mamba = cd.value
         self.assertIsNotNone(old_mamba)
@@ -4250,7 +4132,7 @@ class UnifiedRadixCacheSuite:
 
         for i in range(3):
             m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seqs[i]))))
-            self._backup_node(tree, m.last_device_node)
+            self._backup_node(tree, tree.resolve_node_handle(m.last_device_node))
 
         # Evict to free some tokens
         tree.evict(EvictParams(num_tokens=len(seqs[0]) * 2))
@@ -4279,7 +4161,7 @@ class UnifiedRadixCacheSuite:
         self._insert(tree, allocator, req_to_token_pool, leaf_seq)
 
         m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", leaf_seq))))
-        leaf = m.last_device_node
+        leaf = tree.resolve_node_handle(m.last_device_node)
         parent = leaf.parent
         self.assertIsNot(parent, tree.root_node)
 

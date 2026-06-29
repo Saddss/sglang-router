@@ -21,9 +21,7 @@ from __future__ import annotations
 
 import sys
 from array import array
-from collections import defaultdict
-from functools import partial
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -49,11 +47,17 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 
 
+# Only expose NodeId (== UnifiedTreeNode.id) outside the TreeCore.
+NodeId = int
+
+
 class UnifiedTreeNode:
     counter = 0
 
     def __init__(self, tree_components: tuple[ComponentType, ...], priority: int = 0):
-        self.children = defaultdict(partial(UnifiedTreeNode, tree_components))
+        # Plain dict (not defaultdict): a missing-key read must raise, never
+        # silently mint an unregistered node outside the TreeCore arena.
+        self.children: dict[Any, UnifiedTreeNode] = {}
         self.parent: UnifiedTreeNode | None = None
         self.key: Optional[RadixKey] = None
         self.tree_components = tree_components
@@ -286,17 +290,42 @@ class RadixTreeCore(RadixTreeCoreInterface):
         self.components = components
         self._components_tuple = tuple(components.values())
 
+    def _new_node(self, priority: int = 0) -> UnifiedTreeNode:
+        """Create and register a tree node in the arena."""
+        node = UnifiedTreeNode(self.tree_components, priority=priority)
+        self._register_node(node)
+        return node
+
+    def _register_node(self, node: UnifiedTreeNode) -> None:
+        """Register a tree node in the arena."""
+        self._node_arena[node.id] = node
+
+    def _unregister_node(self, node: UnifiedTreeNode) -> None:
+        """Drop a tree node from the arena."""
+        self._node_arena.pop(node.id, None)
+
+    def node_by_id(self, node_id: NodeId) -> UnifiedTreeNode:
+        """Resolve a NodeId back to its tree node.
+
+        TODO(Jialin): Make TreeCore-internal after the Unified Radix Cache split.
+        """
+        return self._node_arena[node_id]
+
     def reset(self) -> None:
         """Rebuild the root, LRUs, sizes, evictable-leaf sets, and the empty
         match result. Uses ``tree_components`` (config), so it runs before the
         component drivers are installed."""
-        self.root_node = UnifiedTreeNode(self.tree_components)
+        # Maintains the NodeId -> active tree node mapping.
+        self._node_arena: dict[NodeId, UnifiedTreeNode] = {}
+
+        self.root_node = self._new_node()
         self.root_node.priority = -sys.maxsize
         self.root_node.key = RadixKey(array("q"), None)
         self.root_node.component_data[BASE_COMPONENT_TYPE].value = []
         self.root_node.hash_value = []
         for ct in self.tree_components:
             self.root_node.component_data[ct].lock_ref = 1
+
         self.component_evictable_size_ = {ct: 0 for ct in self.tree_components}
         self.component_protected_size_ = {ct: 0 for ct in self.tree_components}
 
@@ -317,7 +346,7 @@ class RadixTreeCore(RadixTreeCoreInterface):
                 dtype=torch.int64,
                 device=self.device,
             ),
-            last_device_node=self.root_node,
-            last_host_node=self.root_node,
-            best_match_node=self.root_node,
+            last_device_node=self.root_node.id,
+            last_host_node=self.root_node.id,
+            best_match_node=self.root_node.id,
         )
