@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     DecLockRefResult,
     IncLockRefResult,
+    MatchPrefixParams,
     MatchResult,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -47,6 +48,7 @@ from sglang.srt.mem_cache.unified_cache_components import (
     ComponentType,
     EvictLayer,
     FullComponent,
+    LRURefreshPhase,
     MambaComponent,
     SWAComponent,
     TreeComponent,
@@ -274,6 +276,7 @@ class RadixTreeCore(RadixTreeCoreInterface):
     ):
         self.page_size = params.page_size
         self.is_eagle = params.is_eagle
+        self.enable_hicache = False
         self.eviction_strategy = get_eviction_strategy(params.eviction_policy.lower())
 
         # ``device`` is derived from the construction-time allocator; the
@@ -490,6 +493,173 @@ class RadixTreeCore(RadixTreeCoreInterface):
         self._update_evictable_leaf_sets(new_node)
         self._update_evictable_leaf_sets(child)
         return new_node, action
+
+    def tag_hicache_enabled(self) -> None:
+        self.enable_hicache = True
+
+    def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
+        key = params.key
+        key, _ = key.maybe_to_bigram_view(self.is_eagle)
+        if len(key) == 0:
+            return self._empty_match_result
+        key = key.page_aligned(self.page_size)
+        if len(key) == 0:
+            return self._empty_match_result
+
+        (
+            value,
+            best_match_node,
+            best_match_device_node,
+            best_match_device_value_len,
+            action,
+        ) = self._match_prefix_helper(key)
+        return self._match_post_processor(
+            params,
+            value,
+            best_match_node,
+            best_match_device_node,
+            best_match_device_value_len,
+            action,
+        )
+
+    def _match_prefix_helper(self, key: RadixKey) -> tuple[
+        list[torch.Tensor],
+        UnifiedTreeNode,
+        UnifiedTreeNode,
+        int,
+        Optional[ControllerAction],
+    ]:
+        # Non-HiCache mode has only device-resident matches, so the scheduler
+        # device anchor follows the best match. In HiCache mode, host-backed
+        # nodes can also match, so we separately track the best device-resident
+        # match for scheduler prefix indices and locking.
+        node = self.root_node
+        child_key = key.child_key(self.page_size)
+        value: list[torch.Tensor] = []
+        best_match_node = node
+        best_match_device_node = node
+        best_match_device_value_len = 0
+        action: Optional[ControllerAction] = None
+        separate_device_match = self.enable_hicache
+        if separate_device_match:
+            validators = tuple(
+                comp.create_match_validator() for comp in self._components_tuple
+            )
+            device_validators = tuple(
+                comp.create_match_validator(match_device_only=True)
+                for comp in self._components_tuple
+            )
+        else:
+            validators = tuple(
+                comp.create_match_validator(match_device_only=True)
+                for comp in self._components_tuple
+            )
+
+        def _all_valid(validators, node):
+            return all([v(node) for v in validators])
+
+        def _update_best_if_valid(node):
+            nonlocal best_match_node
+            nonlocal best_match_device_value_len, best_match_device_node
+            matched = _all_valid(validators, node)
+            if matched:
+                best_match_node = node
+
+            if not separate_device_match:
+                if matched:
+                    best_match_device_value_len = len(value)
+                    best_match_device_node = node
+                return
+            if _all_valid(device_validators, node):
+                best_match_device_value_len = len(value)
+                best_match_device_node = node
+
+        while len(key) > 0 and child_key in node.children:
+            child = node.children[child_key]
+
+            # HiCache: dead node (evicted + not backuped) — stop traversal
+            if child.evicted and not child.backuped:
+                break
+
+            prefix_len = child.key.match(key, page_size=self.page_size)
+            if prefix_len < len(child.key):
+                node, action = self._split_node(child.key, child, prefix_len)
+                if not node.evicted:
+                    value.append(node.component_data[BASE_COMPONENT_TYPE].value)
+                _update_best_if_valid(node)
+                break
+
+            if not child.evicted:
+                value.append(child.component_data[BASE_COMPONENT_TYPE].value)
+            node = child
+            _update_best_if_valid(node)
+            key = key[prefix_len:]
+            if len(key):
+                child_key = key.child_key(self.page_size)
+
+        return (
+            value,
+            best_match_node,
+            best_match_device_node,
+            best_match_device_value_len,
+            action,
+        )
+
+    def _match_post_processor(
+        self,
+        params: MatchPrefixParams,
+        value: list[torch.Tensor],
+        best_match_node: UnifiedTreeNode,
+        best_match_device_node: UnifiedTreeNode,
+        best_match_device_value_len: int,
+        action: Optional[ControllerAction],
+    ) -> MatchResult:
+        node_update = best_match_node
+        for comp in self._components_tuple:
+            if comp.component_type == BASE_COMPONENT_TYPE:
+                continue  # Full uses last_access_time, not LRU
+            comp.refresh_lru(LRURefreshPhase.MATCH_END, node_update, self.root_node)
+
+        cur_time = get_and_increase_time_counter()
+        while node_update:
+            node_update.last_access_time = cur_time
+            cur_time -= 0.00001
+            node_update = node_update.parent
+
+        # last_host_node will be used as the starting node for the subsequent
+        # `prefetch_from_storage` flow. We directly use best_match_node here,
+        # because best_match_node represents the node where all components
+        # have reached consensus on both device & host availability.
+        last_host_node = (
+            best_match_node if self.enable_hicache else best_match_device_node
+        )
+
+        if best_match_device_value_len > 0:
+            device_indices = torch.cat(value[:best_match_device_value_len])
+        else:
+            device_indices = self._empty_match_result.device_indices
+        result = MatchResult(
+            device_indices=device_indices,
+            last_device_node=best_match_device_node,
+            last_host_node=last_host_node,
+            best_match_node=best_match_node,
+            host_hit_length=0,
+        )
+
+        for component in self._components_tuple:
+            result = component.finalize_match_result(
+                result=result,
+                params=params,
+                value_chunks=value,
+                best_value_len=best_match_device_value_len,
+            )
+        # Expose only NodeIds outside TreeCore.
+        return result._replace(
+            last_device_node=result.last_device_node.id,
+            last_host_node=result.last_host_node.id,
+            best_match_node=result.best_match_node.id,
+            controller_actions=[action] if action is not None else [],
+        )
 
     def evictable_size(self) -> int:
         return self.component_evictable_size_.get(BASE_COMPONENT_TYPE, 0)

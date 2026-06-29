@@ -26,6 +26,7 @@ from sglang.srt.observability.metrics_collector import (
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_cache.controller_action import ControllerAction
     from sglang.srt.mem_cache.unified_cache_components.tree_component import (
         ComponentType,
     )
@@ -187,6 +188,8 @@ class MatchResult(NamedTuple):
     mamba_host_hit_length: int = 0
     mamba_branching_seqlen: Optional[int] = None
     cache_protected_len: Optional[int] = None
+    # ControllerActions the Controller must apply.
+    controller_actions: list[ControllerAction] = []
 
 
 def zero_match_result(tree_cache, match_result: MatchResult) -> MatchResult:

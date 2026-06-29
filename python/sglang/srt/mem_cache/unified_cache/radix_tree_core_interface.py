@@ -20,6 +20,8 @@ if TYPE_CHECKING:
         DecLockRefParams,
         DecLockRefResult,
         IncLockRefResult,
+        MatchPrefixParams,
+        MatchResult,
     )
     from sglang.srt.mem_cache.unified_cache.radix_tree_core import UnifiedTreeNode
 
@@ -112,3 +114,13 @@ class RadixTreeCoreInterface(ABC):
 
     @abstractmethod
     def all_mamba_values_flatten(self) -> torch.Tensor: ...
+
+    @abstractmethod
+    def tag_hicache_enabled(self) -> None:
+        """Mark the host tier (HiCache) as wired."""
+        ...
+
+    @abstractmethod
+    def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
+        """Match a key against the tree; returns device indices + boundary NodeIds."""
+        ...
