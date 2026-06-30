@@ -156,7 +156,6 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
-        self.write_through_threshold = 256
         self.prefetch_stop_policy = "best_effort"
         self.prefetch_threshold = 256
         self.prefetch_timeout_base = 1.0
@@ -326,6 +325,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # State initialization
         self.write_through_threshold = (
             1 if server_args.hicache_write_policy == "write_through" else 2
+        )
+        self.is_write_back = (
+            self.cache_controller is not None
+            and self.cache_controller.write_policy == "write_back"
         )
         self.load_back_threshold = 10
         self.prefetch_stop_policy = server_args.hicache_storage_prefetch_policy
@@ -712,7 +715,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 if dup_start < consumed_from:
                     device_kv_to_free.append(value_slice[dup_start:consumed_from])
 
-            self._inc_hit_count(node, params.chunked)
+            if self.tree_core._inc_hit_count_and_check(node, params.chunked):
+                self.write_backup(node)
             total_prefix_length += prefix_len
             key = key[prefix_len:]
             value = value[prefix_len:]
@@ -769,8 +773,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     LRURefreshPhase.INSERT_END, target_node, self.root_node
                 )
 
-        if is_new_leaf:
-            self._inc_hit_count(target_node, params.chunked)
+        if is_new_leaf and self.tree_core._inc_hit_count_and_check(
+            target_node, params.chunked
+        ):
+            self.write_backup(target_node)
         return result
 
     def _insert_helper_host(
@@ -1316,23 +1322,6 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             )
         return transfers
-
-    def _inc_hit_count(self, node: UnifiedTreeNode, chunked: bool = False) -> None:
-        """Increment hit count; trigger write_backup when threshold reached."""
-        if node.evicted or chunked:
-            return
-        if (
-            self.cache_controller is not None
-            and self.cache_controller.write_policy == "write_back"
-        ):
-            return
-        node.hit_count += 1
-        if (
-            self.cache_controller is not None
-            and not node.backuped
-            and node.hit_count >= self.write_through_threshold
-        ):
-            self.write_backup(node)
 
     def write_backup_storage(self, node: UnifiedTreeNode) -> None:
         if (
@@ -2412,6 +2401,22 @@ class UnifiedRadixCache(BasePrefixCache):
     @enable_storage.setter
     def enable_storage(self, value) -> None:
         self.tree_core.enable_storage = value
+
+    @property
+    def write_through_threshold(self):
+        return self.tree_core.write_through_threshold
+
+    @write_through_threshold.setter
+    def write_through_threshold(self, value) -> None:
+        self.tree_core.write_through_threshold = value
+
+    @property
+    def is_write_back(self):
+        return self.tree_core.is_write_back
+
+    @is_write_back.setter
+    def is_write_back(self, value) -> None:
+        self.tree_core.is_write_back = value
 
     @property
     def eviction_strategy(self):

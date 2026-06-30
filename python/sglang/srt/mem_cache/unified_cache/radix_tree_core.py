@@ -286,6 +286,8 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         self.is_eagle = params.is_eagle
         self.enable_hicache = False
         self.enable_storage = False
+        self.write_through_threshold = 256
+        self.is_write_back = False
         self.eviction_strategy = get_eviction_strategy(params.eviction_policy.lower())
 
         # ``device`` is derived from the construction-time allocator; the
@@ -553,6 +555,21 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
 
     def set_hicache_enabled(self) -> None:
         self.enable_hicache = True
+
+    def _inc_hit_count_and_check(
+        self, node: UnifiedTreeNode, chunked: bool = False
+    ) -> bool:
+        """Increment hit count; check whether a write backup should be fired."""
+        if node.evicted or chunked:
+            return False
+        if self.is_write_back:
+            return False
+        node.hit_count += 1
+        return (
+            self.enable_hicache
+            and not node.backuped
+            and node.hit_count >= self.write_through_threshold
+        )
 
     def mark_write_through_pending(self, node_id: NodeId) -> None:
         """Mark a node as having an in-flight write-through backup."""
