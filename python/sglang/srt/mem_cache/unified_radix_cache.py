@@ -743,7 +743,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 device_kv_to_free.append(value)
                 controller_actions.append(FreeDeviceKV(device_kv_to_free))
                 if backup_node is not None:
-                    controller_actions.append(self.build_backup_kv_action(backup_node))
+                    controller_actions.append(
+                        self.tree_core._build_backup_kv_action(backup_node)
+                    )
                 return InsertResult(
                     prefix_len=total_prefix_length,
                     controller_actions=controller_actions,
@@ -783,7 +785,9 @@ class UnifiedRadixCache(BasePrefixCache):
         ):
             backup_node = target_node
         if backup_node is not None:
-            controller_actions.append(self.build_backup_kv_action(backup_node))
+            controller_actions.append(
+                self.tree_core._build_backup_kv_action(backup_node)
+            )
         return result
 
     def _insert_helper_host(
@@ -1069,29 +1073,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.cache_controller is None:
             return 0
         return self._execute_and_commit_kv_backup(
-            self.build_backup_kv_action(node, write_back), write_back
+            self.tree_core._build_backup_kv_action(node, write_back), write_back
         )
-
-    def build_backup_kv_action(
-        self, node: UnifiedTreeNode, write_back: bool = False
-    ) -> BackupKV:
-        """Build the backup action for a node and its unbacked ancestors."""
-        # Backup invariant (write-through): parent must be backuped first.
-        chain = [node]
-        if not write_back:
-            ancestor = node.parent
-            while (
-                ancestor is not None
-                and ancestor is not self.root_node
-                and not ancestor.backuped
-            ):
-                chain.append(ancestor)
-                ancestor = ancestor.parent
-        specs = []
-        for target in reversed(chain):  # ancestors first
-            device_value, comp_xfers = self._build_backup_spec(target)
-            specs.append(BackupKVSpec(target.id, device_value, comp_xfers))
-        return BackupKV(specs)
 
     def _execute_and_commit_kv_backup(
         self, action: BackupKV, write_back: bool = False
@@ -1112,18 +1095,6 @@ class UnifiedRadixCache(BasePrefixCache):
             self._track_write_through_node(node_id, lock_params)
             written = len(host_indices)
         return written
-
-    def _build_backup_spec(self, node: UnifiedTreeNode):
-        """Gather device value backup spec."""
-        device_value = node.component_data[BASE_COMPONENT_TYPE].value
-        comp_xfers: dict[ComponentType, list] = {}
-        for comp in self.tree_core._components_tuple:
-            if comp.component_type == BASE_COMPONENT_TYPE:
-                continue
-            t = comp.build_hicache_transfers(node, CacheTransferPhase.BACKUP_HOST)
-            if t:
-                comp_xfers[comp.component_type] = t
-        return device_value, comp_xfers
 
     def _build_backup_sidecar(self, device_value, comp_xfers):
         """Gather sidecar transfer spec."""

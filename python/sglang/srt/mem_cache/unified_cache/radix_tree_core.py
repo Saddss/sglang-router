@@ -37,6 +37,8 @@ from sglang.srt.mem_cache.events import KVCacheEventMixin
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.controller_action import (
+    BackupKV,
+    BackupKVSpec,
     ControllerAction,
     ReplaceWriteThroughOnNodeSplit,
 )
@@ -596,6 +598,39 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
                 CacheTransferPhase.BACKUP_HOST,
                 transfers=xfers,
             )
+
+    def _build_backup_kv_action(
+        self, node: UnifiedTreeNode, write_back: bool = False
+    ) -> BackupKV:
+        """Build the backup action for a node and its unbacked ancestors."""
+        # Backup invariant (write-through): parent must be backuped first.
+        chain = [node]
+        if not write_back:
+            ancestor = node.parent
+            while (
+                ancestor is not None
+                and ancestor is not self.root_node
+                and not ancestor.backuped
+            ):
+                chain.append(ancestor)
+                ancestor = ancestor.parent
+        specs = []
+        for target in reversed(chain):  # ancestors first
+            device_value, comp_xfers = self._build_backup_spec(target)
+            specs.append(BackupKVSpec(target.id, device_value, comp_xfers))
+        return BackupKV(specs)
+
+    def _build_backup_spec(self, node: UnifiedTreeNode):
+        """Gather device value backup spec."""
+        device_value = node.component_data[BASE_COMPONENT_TYPE].value
+        comp_xfers: dict[ComponentType, list] = {}
+        for comp in self._components_tuple:
+            if comp.component_type == BASE_COMPONENT_TYPE:
+                continue
+            t = comp.build_hicache_transfers(node, CacheTransferPhase.BACKUP_HOST)
+            if t:
+                comp_xfers[comp.component_type] = t
+        return device_value, comp_xfers
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         key = params.key
