@@ -124,3 +124,8 @@ class RadixTreeCoreInterface(ABC):
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         """Match a key against the tree; returns device indices + boundary NodeIds."""
         ...
+
+    @abstractmethod
+    def take_events(self) -> list:
+        """Drain and return the buffered KV-cache placement events."""
+        ...

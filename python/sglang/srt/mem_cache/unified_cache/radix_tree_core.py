@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.events import KVCacheEventMixin
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.controller_action import (
     ControllerAction,
@@ -260,7 +261,7 @@ COMPONENT_REGISTRY: dict[ComponentType, type[TreeComponent]] = {
 }
 
 
-class RadixTreeCore(RadixTreeCoreInterface):
+class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
     """The radix tree mechanism: owns the tree structure, per-node values, the
     per-component LRUs, the size/leaf bookkeeping, and the component drivers,
     plus ``reset()``.
@@ -292,6 +293,9 @@ class RadixTreeCore(RadixTreeCoreInterface):
         self.tree_components = tuple(params.tree_components)
         self.components: dict[ComponentType, TreeComponent] = {}
         self._components_tuple: tuple[TreeComponent, ...] = ()
+
+        self.enable_kv_cache_events = params.enable_kv_cache_events
+        self.kv_event_queue = []
 
         self.reset()
 
