@@ -1096,17 +1096,41 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.cache_controller is None:
             return 0
 
-        # Backup invariant (write-through): parent must be backuped first
-        if not write_back and (
-            node.parent is not self.root_node and not node.parent.backuped
-        ):
-            if self.write_backup(node.parent) <= 0:
-                return 0
+        # Backup invariant (write-through): parent must be backuped first.
+        # Collect all non-backuped ancestors.
+        chain = [node]
+        if not write_back:
+            ancestor = node.parent
+            while (
+                ancestor is not None
+                and ancestor is not self.root_node
+                and not ancestor.backuped
+            ):
+                chain.append(ancestor)
+                ancestor = ancestor.parent
 
+        written = 0
+        # Backup ancestors first.
+        for target in reversed(chain):
+            device_value, comp_xfers, sidecar_xfers = self._build_backup_spec(target)
+            host_indices = self._do_backup_io(
+                target, device_value, comp_xfers, sidecar_xfers
+            )
+            # Stop the chain at the first failed backup.
+            if host_indices is None:
+                return 0
+            self._commit_backup(target, host_indices, comp_xfers)
+            lock_params = None
+            if not write_back:
+                lock_params = self.inc_lock_ref(target.id).to_dec_params()
+            self._track_write_through_node(target, lock_params)
+            written = len(host_indices)
+        return written
+
+    def _build_backup_spec(self, node: UnifiedTreeNode):
+        """Gather information to define Backup action."""
         device_value = node.component_data[BASE_COMPONENT_TYPE].value
         kv_xfer = PoolTransfer(name=PoolName.KV, device_indices=device_value)
-
-        # Build aux transfers, keyed per component.
         comp_xfers: dict[ComponentType, list] = {}
         for comp in self.tree_core._components_tuple:
             if comp.component_type == BASE_COMPONENT_TYPE:
@@ -1117,25 +1141,24 @@ class UnifiedRadixCache(BasePrefixCache):
         sidecar_xfers = self._build_sidecar_transfers(
             CacheTransferPhase.BACKUP_HOST, kv_xfer, comp_xfers
         )
+        return device_value, comp_xfers, sidecar_xfers
 
-        # Pre-evict host if insufficient
+    def _do_backup_io(self, node, device_value, comp_xfers, sidecar_xfers):
+        """Execute Backup action."""
         kv_tokens = len(device_value)
         host_avail = self.cache_controller.mem_pool_host.available_size()
         if host_avail < kv_tokens:
             needed = kv_tokens - host_avail
-            evicted = self.evict_host(needed)
-            if evicted < needed:
-                return 0
-
+            if self.evict_host(needed) < needed:
+                return None
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        host_indices = self.cache_controller.write(
+        return self.cache_controller.write(
             device_value, node_id=node.id, extra_pools=aux_xfers or None
         )
-        if host_indices is None:
-            return 0
 
-        # Commit
+    def _commit_backup(self, node, host_indices, comp_xfers) -> None:
+        """Commit successful backup onto the node."""
         kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=host_indices)
         self.components[BASE_COMPONENT_TYPE].commit_hicache_transfer(
             node,
@@ -1148,12 +1171,6 @@ class UnifiedRadixCache(BasePrefixCache):
                 CacheTransferPhase.BACKUP_HOST,
                 transfers=xfers,
             )
-
-        lock_params = None
-        if not write_back:
-            lock_params = self.inc_lock_ref(node.id).to_dec_params()
-        self._track_write_through_node(node, lock_params)
-        return len(host_indices)
 
     def _track_write_through_node(
         self,
