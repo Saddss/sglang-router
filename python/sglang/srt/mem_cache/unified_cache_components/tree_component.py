@@ -22,7 +22,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolTransfer, PoolTransferResul
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-    from sglang.srt.mem_cache.unified_cache.controller_action import ControllerAction
+    from sglang.srt.mem_cache.unified_cache.cache_action import CacheAction
     from sglang.srt.mem_cache.unified_radix_cache import (
         UnifiedRadixCache,
         UnifiedTreeNode,
@@ -182,7 +182,7 @@ class TreeComponent(ABC):
         total_prefix_len: int,
         value_slice: torch.Tensor,
         params: InsertParams,
-        controller_actions: list[ControllerAction],
+        cache_actions: list[CacheAction],
     ) -> int:
         """Called per-node when an insert's key overlaps an existing node.
         Returns the index within value_slice from which this component
@@ -205,7 +205,7 @@ class TreeComponent(ABC):
         prefix_len: int,
         total_prefix_len: int,
         params: InsertParams,
-        controller_actions: list[ControllerAction],
+        cache_actions: list[CacheAction],
     ) -> None:
         """Called after _unevict_node_on_insert restores the base (Full) value
         on an evicted node. Aux components (e.g. SWA) override this to rebuild

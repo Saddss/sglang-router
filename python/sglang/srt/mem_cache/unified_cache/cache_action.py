@@ -1,4 +1,4 @@
-"""A TreeCore emits ControllerActions through the TreeCoreInterface to guide
+"""A TreeCore emits CacheActions through the TreeCoreInterface to guide
 Controller behavior.
 """
 
@@ -48,4 +48,4 @@ class BackupKV(NamedTuple):
     specs: list[BackupKVSpec]
 
 
-ControllerAction = ReplaceWriteThroughOnNodeSplit | FreeDeviceKV | BackupKV
+CacheAction = ReplaceWriteThroughOnNodeSplit | FreeDeviceKV | BackupKV

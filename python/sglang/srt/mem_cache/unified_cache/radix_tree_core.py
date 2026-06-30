@@ -38,10 +38,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.events import KVCacheEventMixin
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.unified_cache.controller_action import (
+from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
     BackupKVSpec,
-    ControllerAction,
+    CacheAction,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
 )
@@ -469,7 +469,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
 
     def _split_node(
         self, key: RadixKey, child: UnifiedTreeNode, split_len: int
-    ) -> tuple[UnifiedTreeNode, Optional[ControllerAction]]:
+    ) -> tuple[UnifiedTreeNode, Optional[CacheAction]]:
         new_node = self._new_node(priority=child.priority)
         new_node.children = {key[split_len:].child_key(self.page_size): child}
         new_node.parent = child.parent
@@ -490,7 +490,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         new_node.parent.children[key.child_key(self.page_size)] = new_node
 
         # A split of a backuped node tells the Controller to fix its publish list.
-        action: Optional[ControllerAction] = None
+        action: Optional[CacheAction] = None
         if child.write_through_pending_id is not None:
             ack_id = child.write_through_pending_id
             new_node.write_through_pending_id = ack_id
@@ -663,7 +663,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
 
         child_key = key.child_key(self.page_size)
         total_prefix_length = 0
-        controller_actions: list[ControllerAction] = []
+        cache_actions: list[CacheAction] = []
         # Trigger backup from the deepest threshold-crossing node.
         backup_node: Optional[UnifiedTreeNode] = None
         # Collect unreferenced device KV values during the walk.
@@ -675,7 +675,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             if prefix_len < len(node.key):
                 node, action = self._split_node(node.key, node, prefix_len)
                 if action is not None:
-                    controller_actions.append(action)
+                    cache_actions.append(action)
             node.priority = max(node.priority, priority)
 
             if node.evicted:
@@ -691,7 +691,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
                         prefix_len=prefix_len,
                         total_prefix_len=total_prefix_length,
                         params=params,
-                        controller_actions=controller_actions,
+                        cache_actions=cache_actions,
                     )
             else:
                 value_slice = value[:prefix_len]
@@ -704,7 +704,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
                         total_prefix_len=total_prefix_length,
                         value_slice=value_slice,
                         params=params,
-                        controller_actions=controller_actions,
+                        cache_actions=cache_actions,
                     )
                     consumed_from = min(consumed_from, comp_consumed_from)
 
@@ -735,12 +735,12 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
                 # resources here or propagate a flag so that
                 # cleanup_after_caching_req can free them properly.
                 device_kv_to_free.append(value)
-                controller_actions.append(FreeDeviceKV(device_kv_to_free))
+                cache_actions.append(FreeDeviceKV(device_kv_to_free))
                 if backup_node is not None:
-                    controller_actions.append(self._build_backup_kv_action(backup_node))
+                    cache_actions.append(self._build_backup_kv_action(backup_node))
                 return InsertResult(
                     prefix_len=total_prefix_length,
-                    controller_actions=controller_actions,
+                    cache_actions=cache_actions,
                 )
             target_node = self._add_new_node(node, key, value, priority=priority)
             is_new_leaf = True
@@ -750,9 +750,9 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         # Finalize: let each component attach its data to the target node.
         # e.g. Mamba attaches mamba_value to the leaf node
         if device_kv_to_free:
-            controller_actions.append(FreeDeviceKV(device_kv_to_free))
+            cache_actions.append(FreeDeviceKV(device_kv_to_free))
         result = InsertResult(
-            prefix_len=total_prefix_length, controller_actions=controller_actions
+            prefix_len=total_prefix_length, cache_actions=cache_actions
         )
         for component in self._components_tuple:
             component.commit_insert_component_data(
@@ -773,7 +773,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         if is_new_leaf and self._inc_hit_count_and_check(target_node, params.chunked):
             backup_node = target_node
         if backup_node is not None:
-            controller_actions.append(self._build_backup_kv_action(backup_node))
+            cache_actions.append(self._build_backup_kv_action(backup_node))
         return result
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
@@ -806,7 +806,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         UnifiedTreeNode,
         UnifiedTreeNode,
         int,
-        Optional[ControllerAction],
+        Optional[CacheAction],
     ]:
         # Non-HiCache mode has only device-resident matches, so the scheduler
         # device anchor follows the best match. In HiCache mode, host-backed
@@ -818,7 +818,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         best_match_node = node
         best_match_device_node = node
         best_match_device_value_len = 0
-        action: Optional[ControllerAction] = None
+        action: Optional[CacheAction] = None
         separate_device_match = self.enable_hicache
         if separate_device_match:
             validators = tuple(
@@ -891,7 +891,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         best_match_node: UnifiedTreeNode,
         best_match_device_node: UnifiedTreeNode,
         best_match_device_value_len: int,
-        action: Optional[ControllerAction],
+        action: Optional[CacheAction],
     ) -> MatchResult:
         node_update = best_match_node
         for comp in self._components_tuple:
@@ -937,7 +937,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             last_device_node=result.last_device_node.id,
             last_host_node=result.last_host_node.id,
             best_match_node=result.best_match_node.id,
-            controller_actions=[action] if action is not None else [],
+            cache_actions=[action] if action is not None else [],
         )
 
     def evictable_size(self) -> int:

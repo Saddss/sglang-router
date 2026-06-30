@@ -32,10 +32,10 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.unified_cache.controller_action import (
+from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
     BackupKVSpec,
-    ControllerAction,
+    CacheAction,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
 )
@@ -356,7 +356,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.disable:
             return self.tree_core._empty_match_result
         result = self.tree_core.match_prefix(params)
-        self._apply_controller_actions(result.controller_actions)
+        self._apply_cache_actions(result.cache_actions)
         return result
 
     def resolve_node_handle(self, node_handle):
@@ -373,7 +373,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.disable:
             return InsertResult(prefix_len=0)
         result = self.tree_core.insert(params)
-        self._apply_controller_actions(result.controller_actions)
+        self._apply_cache_actions(result.cache_actions)
         return result
 
     def evict(self, params: EvictParams) -> EvictResult:
@@ -621,12 +621,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
     # ---- Internal Helpers ----
 
-    def _apply_controller_actions(self, actions: list[ControllerAction]) -> None:
+    def _apply_cache_actions(self, actions: list[CacheAction]) -> None:
         for action in actions:
-            self._apply_controller_action(action)
+            self._apply_cache_action(action)
 
-    def _apply_controller_action(self, action: ControllerAction) -> None:
-        # Forward each ControllerAction to its Controller handler by type.
+    def _apply_cache_action(self, action: CacheAction) -> None:
+        # Forward each CacheAction to its Controller handler by type.
         if isinstance(action, ReplaceWriteThroughOnNodeSplit):
             self._replace_pending_write_through_node(
                 action.ack_id,
@@ -639,7 +639,7 @@ class UnifiedRadixCache(BasePrefixCache):
         elif isinstance(action, BackupKV):
             self._execute_and_commit_kv_backup(action)
         else:
-            raise AssertionError(f"unhandled ControllerAction: {type(action).__name__}")
+            raise AssertionError(f"unhandled CacheAction: {type(action).__name__}")
 
     def _insert_helper_host(
         self,
@@ -655,7 +655,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         child_key = key.child_key(self.page_size)
         matched_length = 0
-        controller_actions: list[ControllerAction] = []
+        cache_actions: list[CacheAction] = []
         while len(key) > 0 and child_key in node.children:
             node = node.children[child_key]
             self.tree_core._touch_node(node)
@@ -669,7 +669,7 @@ class UnifiedRadixCache(BasePrefixCache):
             if prefix_len < len(node.key):
                 node, action = self.tree_core._split_node(node.key, node, prefix_len)
                 if action is not None:
-                    controller_actions.append(action)
+                    cache_actions.append(action)
 
             if len(key):
                 child_key = key.child_key(self.page_size)
@@ -677,7 +677,7 @@ class UnifiedRadixCache(BasePrefixCache):
         result = InsertResult(
             prefix_len=matched_length,
             total_len=total_len,
-            controller_actions=controller_actions,
+            cache_actions=cache_actions,
         )
         if len(key) == 0:
             if (
@@ -1406,7 +1406,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 pool_storage_result=operation.pool_storage_result,
             )
 
-        self._apply_controller_actions(insert_result.controller_actions)
+        self._apply_cache_actions(insert_result.cache_actions)
 
         self.cache_controller.mem_pool_host.free(
             host_indices[: insert_result.prefix_len]

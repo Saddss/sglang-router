@@ -33,7 +33,7 @@ from sglang.srt.mem_cache.unified_cache_components.tree_component import (
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-    from sglang.srt.mem_cache.unified_cache.controller_action import ControllerAction
+    from sglang.srt.mem_cache.unified_cache.cache_action import CacheAction
     from sglang.srt.mem_cache.unified_radix_cache import (
         UnifiedRadixCache,
         UnifiedTreeNode,
@@ -175,7 +175,7 @@ class SWAComponent(TreeComponent):
         total_prefix_len: int,
         value_slice: torch.Tensor,
         params: InsertParams,
-        controller_actions: list[ControllerAction],
+        cache_actions: list[CacheAction],
     ) -> int:
         if params.prev_prefix_len >= total_prefix_len + prefix_len:
             return prefix_len
@@ -211,7 +211,7 @@ class SWAComponent(TreeComponent):
             if full_cd.lock_ref > 0:
                 _, action = self.cache.tree_core._split_node(node.key, node, start_idx)
                 if action is not None:
-                    controller_actions.append(action)
+                    cache_actions.append(action)
                 full_cd = node.component_data[BASE_COMPONENT_TYPE]
                 self._restore_device_value_with_locked_full(
                     node, full_cd.value, value_slice[start_idx:]
@@ -220,7 +220,7 @@ class SWAComponent(TreeComponent):
             self.cache.token_to_kv_pool_allocator.free(full_cd.value[start_idx:])
             _, action = self.cache.tree_core._split_node(node.key, node, start_idx)
             if action is not None:
-                controller_actions.append(action)
+                cache_actions.append(action)
             node.component_data[BASE_COMPONENT_TYPE].value = value_slice[
                 start_idx:
             ].clone()
@@ -244,7 +244,7 @@ class SWAComponent(TreeComponent):
         prefix_len: int,
         total_prefix_len: int,
         params: InsertParams,
-        controller_actions: list[ControllerAction],
+        cache_actions: list[CacheAction],
     ) -> None:
         # _unevict_node_on_insert already wrote the request's fresh KV slice
         # into the base value. We just need to rebuild SWA from that slice for
@@ -267,7 +267,7 @@ class SWAComponent(TreeComponent):
             start_idx = swa_evicted_seqlen - total_prefix_len
             _, action = self.cache.tree_core._split_node(node.key, node, start_idx)
             if action is not None:
-                controller_actions.append(action)
+                cache_actions.append(action)
             full_value = node.component_data[BASE_COMPONENT_TYPE].value
             swa_value = self._translate_full_to_swa(full_value)
         else:
@@ -847,7 +847,7 @@ class SWAComponent(TreeComponent):
                         cur.key, cur, fill_start - node_start
                     )
                     if action is not None:
-                        insert_result.controller_actions.append(action)
+                        insert_result.cache_actions.append(action)
                 self._attach_swa_host_value(cur, slice_)
             else:
                 # Already has SWA (or empty overlap): drop this slice.
