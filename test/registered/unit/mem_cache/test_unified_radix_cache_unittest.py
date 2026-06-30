@@ -45,6 +45,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.cache_action import (
+    FreeComponentDeviceKV,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
 )
@@ -4520,6 +4521,39 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
         cache.token_to_kv_pool_allocator.free.assert_has_calls(
             [mock.call(first), mock.call(second)]
         )
+
+    def test_apply_cache_action_routes_free_component_device_kv(self):
+        cache = mock.MagicMock()
+        action = FreeComponentDeviceKV([torch.tensor([4, 5])], ComponentType.SWA)
+        UnifiedRadixCache._apply_cache_action(cache, action)
+        cache._apply_free_component_device_kv.assert_called_once_with(action)
+
+    def test_apply_free_component_device_kv_full_swa_uses_full_attn(self):
+        cache = mock.MagicMock()
+        cache.is_swa_enabled = True
+        indices = torch.tensor([4, 5])
+        UnifiedRadixCache._apply_free_component_device_kv(
+            cache, FreeComponentDeviceKV([indices], ComponentType.FULL)
+        )
+        cache.token_to_kv_pool_allocator.full_attn_allocator.free.assert_called_once_with(
+            indices
+        )
+
+    def test_apply_free_component_device_kv_swa_uses_free_swa(self):
+        cache = mock.MagicMock()
+        indices = torch.tensor([4, 5])
+        UnifiedRadixCache._apply_free_component_device_kv(
+            cache, FreeComponentDeviceKV([indices], ComponentType.SWA)
+        )
+        cache.token_to_kv_pool_allocator.free_swa.assert_called_once_with(indices)
+
+    def test_apply_free_component_device_kv_mamba_uses_mamba_allocator(self):
+        cache = mock.MagicMock()
+        indices = torch.tensor([4, 5])
+        UnifiedRadixCache._apply_free_component_device_kv(
+            cache, FreeComponentDeviceKV([indices], ComponentType.MAMBA)
+        )
+        cache.req_to_token_pool.mamba_allocator.free.assert_called_once_with(indices)
 
     def test_apply_cache_action_unknown_type_raises(self):
         cache = mock.MagicMock()

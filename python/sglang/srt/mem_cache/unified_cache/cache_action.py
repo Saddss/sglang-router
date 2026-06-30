@@ -29,9 +29,16 @@ class ReplaceWriteThroughOnNodeSplit(NamedTuple):
 
 
 class FreeDeviceKV(NamedTuple):
-    """Free unreferenced device KV slots."""
+    """Free unreferenced device KV slots (a SWA-aware combined free)."""
 
     indices: list[torch.Tensor]
+
+
+class FreeComponentDeviceKV(NamedTuple):
+    """Free only the given ``component_type``'s device KV slots."""
+
+    indices: list[torch.Tensor]
+    component_type: ComponentType
 
 
 class BackupKVSpec(NamedTuple):
@@ -48,4 +55,6 @@ class BackupKV(NamedTuple):
     specs: list[BackupKVSpec]
 
 
-CacheAction = ReplaceWriteThroughOnNodeSplit | FreeDeviceKV | BackupKV
+CacheAction = (
+    ReplaceWriteThroughOnNodeSplit | FreeDeviceKV | FreeComponentDeviceKV | BackupKV
+)

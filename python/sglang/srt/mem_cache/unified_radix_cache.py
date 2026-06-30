@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
     BackupKVSpec,
     CacheAction,
+    FreeComponentDeviceKV,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
 )
@@ -132,6 +133,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # directly, the TreeCore builds its own components -- drop both
         # _build_components and set_components here.
         self.tree_core.set_components(self._build_components(params))
+        # Whether SWA is enabled.
+        self.is_swa_enabled = ComponentType.SWA in params.tree_components
 
         self.sidecar_pool_specs: list[SidecarPoolSpec] = []
 
@@ -636,10 +639,29 @@ class UnifiedRadixCache(BasePrefixCache):
         elif isinstance(action, FreeDeviceKV):
             for indices in action.indices:
                 self.token_to_kv_pool_allocator.free(indices)
+        elif isinstance(action, FreeComponentDeviceKV):
+            self._apply_free_component_device_kv(action)
         elif isinstance(action, BackupKV):
             self._execute_and_commit_kv_backup(action)
         else:
             raise AssertionError(f"unhandled CacheAction: {type(action).__name__}")
+
+    def _apply_free_component_device_kv(self, action: FreeComponentDeviceKV) -> None:
+        # Free a single component's device slots.
+        ct = action.component_type
+        alloc = self.token_to_kv_pool_allocator
+        for indices in action.indices:
+            if ct is BASE_COMPONENT_TYPE:
+                if self.is_swa_enabled:
+                    alloc.full_attn_allocator.free(indices)
+                else:
+                    alloc.free(indices)
+            elif ct is ComponentType.SWA:
+                alloc.free_swa(indices)
+            elif ct is ComponentType.MAMBA:
+                self.req_to_token_pool.mamba_allocator.free(indices)
+            else:
+                raise AssertionError(f"unhandled FreeComponentDeviceKV tier: {ct}")
 
     def _insert_helper_host(
         self,
