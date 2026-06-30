@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
+from sglang.srt.disaggregation.kv_events import StorageMedium
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     DecLockRefResult,
@@ -57,7 +58,11 @@ from sglang.srt.mem_cache.unified_cache_components import (
     TreeComponent,
     get_and_increase_time_counter,
 )
-from sglang.srt.mem_cache.utils import get_eviction_strategy, split_node_hash_value
+from sglang.srt.mem_cache.utils import (
+    compute_node_hash_values,
+    get_eviction_strategy,
+    split_node_hash_value,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -280,6 +285,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         self.page_size = params.page_size
         self.is_eagle = params.is_eagle
         self.enable_hicache = False
+        self.enable_storage = False
         self.eviction_strategy = get_eviction_strategy(params.eviction_policy.lower())
 
         # ``device`` is derived from the construction-time allocator; the
@@ -500,7 +506,52 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         self._update_evictable_leaf_sets(child)
         return new_node, action
 
-    def tag_hicache_enabled(self) -> None:
+    def _touch_node(self, node: UnifiedTreeNode):
+        node.last_access_time = get_and_increase_time_counter()
+        if node != self.root_node:
+            for comp in self._components_tuple:
+                if comp.component_type == BASE_COMPONENT_TYPE:
+                    continue
+                comp.refresh_lru(LRURefreshPhase.WALKDOWN, node, self.root_node)
+
+    def _add_new_node(
+        self,
+        parent: UnifiedTreeNode,
+        key: RadixKey,
+        value: torch.Tensor,
+        priority: int = 0,
+    ) -> UnifiedTreeNode:
+        new_node = self._new_node(priority=priority)
+        new_node.parent = parent
+        new_node.key = key
+        new_node.component_data[BASE_COMPONENT_TYPE].value = value.clone()
+        parent.children[key.child_key(self.page_size)] = new_node
+        self.component_evictable_size_[BASE_COMPONENT_TYPE] += len(value)
+        if self.enable_storage:
+            new_node.hash_value = compute_node_hash_values(new_node, self.page_size)
+
+        self._update_evictable_leaf_sets(new_node)
+        self._update_evictable_leaf_sets(parent)
+        self._record_store_event(new_node)
+        return new_node
+
+    def _unevict_node_on_insert(
+        self, node: UnifiedTreeNode, fresh_value: torch.Tensor
+    ) -> None:
+        """Restore an evicted node's Full device value from fresh KV indices
+        during insert."""
+        ct = BASE_COMPONENT_TYPE
+        cd = node.component_data[ct]
+        assert cd.value is None
+        n = len(fresh_value)
+        cd.value = fresh_value.clone()
+        self.component_evictable_size_[ct] += n
+        self._update_evictable_leaf_sets(node)
+        if node.parent is not None:
+            self._update_evictable_leaf_sets(node.parent)
+        self._record_store_event(node, medium=StorageMedium.GPU)
+
+    def set_hicache_enabled(self) -> None:
         self.enable_hicache = True
 
     def commit_backup(

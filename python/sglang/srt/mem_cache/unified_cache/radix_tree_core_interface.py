@@ -118,7 +118,7 @@ class RadixTreeCoreInterface(ABC):
     def all_mamba_values_flatten(self) -> torch.Tensor: ...
 
     @abstractmethod
-    def tag_hicache_enabled(self) -> None:
+    def set_hicache_enabled(self) -> None:
         """Mark the host tier (HiCache) as wired."""
         ...
 

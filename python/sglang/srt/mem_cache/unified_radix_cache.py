@@ -54,10 +54,6 @@ from sglang.srt.mem_cache.unified_cache_components import (
     EvictLayer,
     LRURefreshPhase,
     TreeComponent,
-    get_and_increase_time_counter,
-)
-from sglang.srt.mem_cache.utils import (
-    compute_node_hash_values,
 )
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_STORAGE,
@@ -323,9 +319,9 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_extra_config=storage_extra_config,
             storage_prefetch_threshold=storage_prefetch_threshold,
         )
-        # Notify TreeCore that HiCache is on.
+        # Tag HiCache enablement on the TreeCore.
         if self.cache_controller is not None:
-            self.tree_core.tag_hicache_enabled()
+            self.tree_core.set_hicache_enabled()
 
         # State initialization
         self.write_through_threshold = (
@@ -657,51 +653,6 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             raise AssertionError(f"unhandled ControllerAction: {type(action).__name__}")
 
-    def _touch_node(self, node: UnifiedTreeNode):
-        node.last_access_time = get_and_increase_time_counter()
-        if node != self.root_node:
-            for comp in self.tree_core._components_tuple:
-                if comp.component_type == BASE_COMPONENT_TYPE:
-                    continue
-                comp.refresh_lru(LRURefreshPhase.WALKDOWN, node, self.root_node)
-
-    def _add_new_node(
-        self,
-        parent: UnifiedTreeNode,
-        key: RadixKey,
-        value: torch.Tensor,
-        priority: int = 0,
-    ) -> UnifiedTreeNode:
-        new_node = self.tree_core._new_node(priority=priority)
-        new_node.parent = parent
-        new_node.key = key
-        new_node.component_data[BASE_COMPONENT_TYPE].value = value.clone()
-        parent.children[key.child_key(self.page_size)] = new_node
-        self.component_evictable_size_[BASE_COMPONENT_TYPE] += len(value)
-        if self.enable_storage:
-            new_node.hash_value = compute_node_hash_values(new_node, self.page_size)
-
-        self.tree_core._update_evictable_leaf_sets(new_node)
-        self.tree_core._update_evictable_leaf_sets(parent)
-        self.tree_core._record_store_event(new_node)
-        return new_node
-
-    def _unevict_node_on_insert(
-        self, node: UnifiedTreeNode, fresh_value: torch.Tensor
-    ) -> None:
-        """Restore an evicted node's Full device value from fresh KV indices
-        during insert."""
-        ct = BASE_COMPONENT_TYPE
-        cd = node.component_data[ct]
-        assert cd.value is None
-        n = len(fresh_value)
-        cd.value = fresh_value.clone()
-        self.component_evictable_size_[ct] += n
-        self.tree_core._update_evictable_leaf_sets(node)
-        if node.parent is not None:
-            self.tree_core._update_evictable_leaf_sets(node.parent)
-        self.tree_core._record_store_event(node, medium=StorageMedium.GPU)
-
     def _insert_helper(
         self,
         node: UnifiedTreeNode,
@@ -712,7 +663,7 @@ class UnifiedRadixCache(BasePrefixCache):
         priority = params.priority
         if priority is None:
             priority = 0
-        self._touch_node(node)
+        self.tree_core._touch_node(node)
         node.priority = max(node.priority, priority)
         if len(key) == 0:
             return InsertResult(prefix_len=0, mamba_exist=True)
@@ -723,14 +674,14 @@ class UnifiedRadixCache(BasePrefixCache):
         device_kv_to_free: list[torch.Tensor] = []
         while len(key) > 0 and child_key in node.children:
             node = node.children[child_key]
-            self._touch_node(node)
+            self.tree_core._touch_node(node)
             prefix_len = node.key.match(key, page_size=self.page_size)
             if prefix_len < len(node.key):
                 node = self._split_node(node.key, node, prefix_len)
             node.priority = max(node.priority, priority)
 
             if node.evicted:
-                self._unevict_node_on_insert(node, value[:prefix_len])
+                self.tree_core._unevict_node_on_insert(node, value[:prefix_len])
                 # FULL was restored from the request's fresh KV. Aux
                 # components (e.g. SWA) may still hold tombstones and need
                 # to rebuild their value from the same slice.
@@ -787,7 +738,9 @@ class UnifiedRadixCache(BasePrefixCache):
                     prefix_len=total_prefix_length,
                     controller_actions=[FreeDeviceKV(device_kv_to_free)],
                 )
-            target_node = self._add_new_node(node, key, value, priority=priority)
+            target_node = self.tree_core._add_new_node(
+                node, key, value, priority=priority
+            )
             is_new_leaf = True
         else:
             target_node = node
@@ -828,7 +781,7 @@ class UnifiedRadixCache(BasePrefixCache):
         hash_value: list[str],
     ) -> InsertResult:
         total_len = len(key)
-        self._touch_node(node)
+        self.tree_core._touch_node(node)
         if total_len == 0:
             return InsertResult(prefix_len=0, mamba_exist=True)
 
@@ -836,7 +789,7 @@ class UnifiedRadixCache(BasePrefixCache):
         matched_length = 0
         while len(key) > 0 and child_key in node.children:
             node = node.children[child_key]
-            self._touch_node(node)
+            self.tree_core._touch_node(node)
             prefix_len = node.key.match(key, page_size=self.page_size)
 
             key = key[prefix_len:]
@@ -2447,6 +2400,14 @@ class UnifiedRadixCache(BasePrefixCache):
     @page_size.setter
     def page_size(self, value) -> None:
         self.tree_core.page_size = value
+
+    @property
+    def enable_storage(self):
+        return self.tree_core.enable_storage
+
+    @enable_storage.setter
+    def enable_storage(self, value) -> None:
+        self.tree_core.enable_storage = value
 
     @property
     def eviction_strategy(self):
