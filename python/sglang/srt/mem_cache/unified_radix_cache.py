@@ -632,14 +632,6 @@ class UnifiedRadixCache(BasePrefixCache):
 
     # ---- Internal Helpers ----
 
-    def _split_node(
-        self, key: RadixKey, child: UnifiedTreeNode, split_len: int
-    ) -> UnifiedTreeNode:
-        new_node, action = self.tree_core._split_node(key, child, split_len)
-        if action is not None:
-            self._apply_controller_actions([action])
-        return new_node
-
     def _apply_controller_actions(self, actions: list[ControllerAction]) -> None:
         for action in actions:
             self._apply_controller_action(action)
@@ -687,7 +679,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self.tree_core._touch_node(node)
             prefix_len = node.key.match(key, page_size=self.page_size)
             if prefix_len < len(node.key):
-                node = self._split_node(node.key, node, prefix_len)
+                node, action = self.tree_core._split_node(node.key, node, prefix_len)
+                if action is not None:
+                    controller_actions.append(action)
             node.priority = max(node.priority, priority)
 
             if node.evicted:
@@ -703,6 +697,7 @@ class UnifiedRadixCache(BasePrefixCache):
                         prefix_len=prefix_len,
                         total_prefix_len=total_prefix_length,
                         params=params,
+                        controller_actions=controller_actions,
                     )
             else:
                 value_slice = value[:prefix_len]
@@ -715,6 +710,7 @@ class UnifiedRadixCache(BasePrefixCache):
                         total_prefix_len=total_prefix_length,
                         value_slice=value_slice,
                         params=params,
+                        controller_actions=controller_actions,
                     )
                     consumed_from = min(consumed_from, comp_consumed_from)
 
@@ -804,6 +800,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         child_key = key.child_key(self.page_size)
         matched_length = 0
+        controller_actions: list[ControllerAction] = []
         while len(key) > 0 and child_key in node.children:
             node = node.children[child_key]
             self.tree_core._touch_node(node)
@@ -815,12 +812,18 @@ class UnifiedRadixCache(BasePrefixCache):
             matched_length += prefix_len
 
             if prefix_len < len(node.key):
-                node = self._split_node(node.key, node, prefix_len)
+                node, action = self.tree_core._split_node(node.key, node, prefix_len)
+                if action is not None:
+                    controller_actions.append(action)
 
             if len(key):
                 child_key = key.child_key(self.page_size)
 
-        result = InsertResult(prefix_len=matched_length, total_len=total_len)
+        result = InsertResult(
+            prefix_len=matched_length,
+            total_len=total_len,
+            controller_actions=controller_actions,
+        )
         if len(key) == 0:
             if (
                 node is not self.root_node
@@ -1580,6 +1583,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_result=insert_result,
                 pool_storage_result=operation.pool_storage_result,
             )
+
+        self._apply_controller_actions(insert_result.controller_actions)
 
         self.cache_controller.mem_pool_host.free(
             host_indices[: insert_result.prefix_len]

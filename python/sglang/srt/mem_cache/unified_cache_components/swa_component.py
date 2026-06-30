@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.unified_cache_components.tree_component import (
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.unified_cache.controller_action import ControllerAction
     from sglang.srt.mem_cache.unified_radix_cache import (
         UnifiedRadixCache,
         UnifiedTreeNode,
@@ -101,6 +102,19 @@ class SWAComponent(TreeComponent):
         self.cache.lru_lists[ct].insert_mru(node)
         self.cache.component_evictable_size_[ct] += len(value)
 
+    def _restore_device_value_with_locked_full(
+        self,
+        node: UnifiedTreeNode,
+        full_value: torch.Tensor,
+        incoming_full_value: torch.Tensor,
+    ) -> None:
+        allocator = self.cache.token_to_kv_pool_allocator
+        swa_value = self._translate_full_to_swa(incoming_full_value)
+        allocator.set_full_to_swa_mapping(full_value, swa_value)
+        allocator.full_to_swa_index_mapping[incoming_full_value.to(torch.int64)] = 0
+        allocator.full_attn_allocator.free(incoming_full_value)
+        self._restore_device_value(node, swa_value)
+
     def create_match_validator(
         self, match_device_only: bool = False
     ) -> Callable[[UnifiedTreeNode], bool]:
@@ -161,6 +175,7 @@ class SWAComponent(TreeComponent):
         total_prefix_len: int,
         value_slice: torch.Tensor,
         params: InsertParams,
+        controller_actions: list[ControllerAction],
     ) -> int:
         if params.prev_prefix_len >= total_prefix_len + prefix_len:
             return prefix_len
@@ -169,6 +184,7 @@ class SWAComponent(TreeComponent):
         if not is_tombstone:
             return prefix_len
 
+        full_cd = node.component_data[BASE_COMPONENT_TYPE]
         swa_evicted_seqlen = params.swa_evicted_seqlen
         assert (
             node.component_data[self.component_type].lock_ref == 0
@@ -179,22 +195,32 @@ class SWAComponent(TreeComponent):
 
         if swa_evicted_seqlen <= total_prefix_len:
             # Branch 1: entire value_slice is within SWA window — recover
-            self.cache.token_to_kv_pool_allocator.free(
-                node.component_data[BASE_COMPONENT_TYPE].value
-            )
-            node.component_data[BASE_COMPONENT_TYPE].value = value_slice.clone()
-            swa_value = self._translate_full_to_swa(
-                node.component_data[BASE_COMPONENT_TYPE].value
-            )
+            if full_cd.lock_ref > 0:
+                self._restore_device_value_with_locked_full(
+                    node, full_cd.value, value_slice
+                )
+                return 0
+            self.cache.token_to_kv_pool_allocator.free(full_cd.value)
+            full_cd.value = value_slice.clone()
+            swa_value = self._translate_full_to_swa(full_cd.value)
             self._restore_device_value(node, swa_value)
             return 0
         elif swa_evicted_seqlen < total_prefix_len + prefix_len:
             # Branch 2: value_slice[start_idx:] is within SWA window — partial recover
             start_idx = swa_evicted_seqlen - total_prefix_len
-            self.cache.token_to_kv_pool_allocator.free(
-                node.component_data[BASE_COMPONENT_TYPE].value[start_idx:]
-            )
-            self.cache._split_node(node.key, node, start_idx)
+            if full_cd.lock_ref > 0:
+                _, action = self.cache.tree_core._split_node(node.key, node, start_idx)
+                if action is not None:
+                    controller_actions.append(action)
+                full_cd = node.component_data[BASE_COMPONENT_TYPE]
+                self._restore_device_value_with_locked_full(
+                    node, full_cd.value, value_slice[start_idx:]
+                )
+                return start_idx
+            self.cache.token_to_kv_pool_allocator.free(full_cd.value[start_idx:])
+            _, action = self.cache.tree_core._split_node(node.key, node, start_idx)
+            if action is not None:
+                controller_actions.append(action)
             node.component_data[BASE_COMPONENT_TYPE].value = value_slice[
                 start_idx:
             ].clone()
@@ -218,6 +244,7 @@ class SWAComponent(TreeComponent):
         prefix_len: int,
         total_prefix_len: int,
         params: InsertParams,
+        controller_actions: list[ControllerAction],
     ) -> None:
         # _unevict_node_on_insert already wrote the request's fresh KV slice
         # into the base value. We just need to rebuild SWA from that slice for
@@ -238,7 +265,9 @@ class SWAComponent(TreeComponent):
             swa_value = self._translate_full_to_swa(full_value)
         elif swa_evicted_seqlen < total_prefix_len + prefix_len:
             start_idx = swa_evicted_seqlen - total_prefix_len
-            self.cache._split_node(node.key, node, start_idx)
+            _, action = self.cache.tree_core._split_node(node.key, node, start_idx)
+            if action is not None:
+                controller_actions.append(action)
             full_value = node.component_data[BASE_COMPONENT_TYPE].value
             swa_value = self._translate_full_to_swa(full_value)
         else:
@@ -269,7 +298,8 @@ class SWAComponent(TreeComponent):
             # Node straddles the SWA eviction boundary
             # Split into parent (tombstone, no SWA) and child (with SWA)
             # After _split_node, `node` becomes the child
-            self.cache._split_node(node.key, node, split_pos)
+            _, action = self.cache.tree_core._split_node(node.key, node, split_pos)
+            assert action is None, "new leaf cannot be write-through-pending"
             swa_value = self._translate_full_to_swa(
                 node.component_data[BASE_COMPONENT_TYPE].value
             )
@@ -301,7 +331,8 @@ class SWAComponent(TreeComponent):
         if page_size > 1 and (split_at % page_size != 0 or leaf_len % page_size != 0):
             return
 
-        self.cache._split_node(leaf.key, leaf, split_at)
+        _, action = self.cache.tree_core._split_node(leaf.key, leaf, split_at)
+        assert action is None, "fresh SWA leaf cannot be write-through-pending"
 
     def redistribute_on_node_split(
         self, new_parent: UnifiedTreeNode, child: UnifiedTreeNode
@@ -812,7 +843,11 @@ class SWAComponent(TreeComponent):
             if cd.host_value is None and fill_len > 0:
                 # Tombstone: split off the in-buffer tail if needed, then fill.
                 if fill_start > node_start:
-                    self.cache._split_node(cur.key, cur, fill_start - node_start)
+                    _, action = self.cache.tree_core._split_node(
+                        cur.key, cur, fill_start - node_start
+                    )
+                    if action is not None:
+                        insert_result.controller_actions.append(action)
                 self._attach_swa_host_value(cur, slice_)
             else:
                 # Already has SWA (or empty overlap): drop this slice.
