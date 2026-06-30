@@ -78,6 +78,8 @@ class InsertResult:
     total_len: int = 0
     mamba_exist: bool = False
     inserted_host_node: Any = None
+    # ControllerActions the Controller must apply.
+    controller_actions: list[ControllerAction] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass

@@ -45,6 +45,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.controller_action import (
+    FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
 )
 from sglang.srt.mem_cache.unified_cache_components.tree_component import (
@@ -4426,6 +4427,15 @@ class TestUnifiedRadixCacheControllerActionRouting(CustomTestCase):
         )
         UnifiedRadixCache._apply_controller_action(cache, action)
         cache._replace_pending_write_through_node.assert_called_once_with(7, 2, [3, 2])
+
+    def test_apply_controller_action_routes_free_device_kv(self):
+        cache = mock.MagicMock()
+        first, second = torch.tensor([4, 5]), torch.tensor([6])
+        action = FreeDeviceKV([first, second])
+        UnifiedRadixCache._apply_controller_action(cache, action)
+        cache.token_to_kv_pool_allocator.free.assert_has_calls(
+            [mock.call(first), mock.call(second)]
+        )
 
     def test_apply_controller_action_unknown_type_raises(self):
         cache = mock.MagicMock()

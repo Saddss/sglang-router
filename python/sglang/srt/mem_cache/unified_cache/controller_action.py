@@ -7,6 +7,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
+    import torch
+
     from sglang.srt.mem_cache.unified_cache.radix_tree_core_interface import NodeId
 
 
@@ -24,4 +26,10 @@ class ReplaceWriteThroughOnNodeSplit(NamedTuple):
     new_child_node_id: NodeId
 
 
-ControllerAction = ReplaceWriteThroughOnNodeSplit
+class FreeDeviceKV(NamedTuple):
+    """Free unreferenced device KV slots."""
+
+    indices: list[torch.Tensor]
+
+
+ControllerAction = ReplaceWriteThroughOnNodeSplit | FreeDeviceKV

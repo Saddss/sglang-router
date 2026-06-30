@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.controller_action import (
     ControllerAction,
+    FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
 )
 
@@ -382,6 +383,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
             value = torch.tensor(key.token_ids[: len(key)], dtype=torch.int64)
 
         result = self._insert_helper(self.root_node, key, value, params)
+        self._apply_controller_actions(result.controller_actions)
         return result
 
     def evict(self, params: EvictParams) -> EvictResult:
@@ -649,6 +651,9 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 action.old_node_id,
                 [action.new_node_id, action.new_child_node_id],
             )
+        elif isinstance(action, FreeDeviceKV):
+            for indices in action.indices:
+                self.token_to_kv_pool_allocator.free(indices)
         else:
             raise AssertionError(f"unhandled ControllerAction: {type(action).__name__}")
 
@@ -714,6 +719,8 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         child_key = key.child_key(self.page_size)
         total_prefix_length = 0
+        # Collect unreferenced device KV values during the walk.
+        device_kv_to_free: list[torch.Tensor] = []
         while len(key) > 0 and child_key in node.children:
             node = node.children[child_key]
             self._touch_node(node)
@@ -752,9 +759,7 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
                 dup_start = max(0, params.prev_prefix_len - total_prefix_length)
                 if dup_start < consumed_from:
-                    self.token_to_kv_pool_allocator.free(
-                        value_slice[dup_start:consumed_from]
-                    )
+                    device_kv_to_free.append(value_slice[dup_start:consumed_from])
 
             self._inc_hit_count(node, params.chunked)
             total_prefix_length += prefix_len
@@ -777,8 +782,11 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
                 # TODO: When leaf creation is skipped, We should release all component
                 # resources here or propagate a flag so that
                 # cleanup_after_caching_req can free them properly.
-                self.token_to_kv_pool_allocator.free(value)
-                return InsertResult(prefix_len=total_prefix_length)
+                device_kv_to_free.append(value)
+                return InsertResult(
+                    prefix_len=total_prefix_length,
+                    controller_actions=[FreeDeviceKV(device_kv_to_free)],
+                )
             target_node = self._add_new_node(node, key, value, priority=priority)
             is_new_leaf = True
         else:
@@ -786,7 +794,12 @@ class UnifiedRadixCache(KVCacheEventMixin, BasePrefixCache):
 
         # Finalize: let each component attach its data to the target node.
         # e.g. Mamba attaches mamba_value to the leaf node
-        result = InsertResult(prefix_len=total_prefix_length)
+        controller_actions = (
+            [FreeDeviceKV(device_kv_to_free)] if device_kv_to_free else []
+        )
+        result = InsertResult(
+            prefix_len=total_prefix_length, controller_actions=controller_actions
+        )
         for component in self.tree_core._components_tuple:
             component.commit_insert_component_data(
                 node=target_node,
