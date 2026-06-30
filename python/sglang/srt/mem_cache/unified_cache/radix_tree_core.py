@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
 )
 from sglang.srt.mem_cache.events import KVCacheEventMixin
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.controller_action import (
     ControllerAction,
@@ -45,6 +46,7 @@ from sglang.srt.mem_cache.unified_cache.radix_tree_core_interface import (
 from sglang.srt.mem_cache.unified_cache_components import (
     _NUM_COMPONENT_TYPES,
     BASE_COMPONENT_TYPE,
+    CacheTransferPhase,
     ComponentData,
     ComponentType,
     EvictLayer,
@@ -500,6 +502,27 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
 
     def tag_hicache_enabled(self) -> None:
         self.enable_hicache = True
+
+    def commit_backup(
+        self,
+        node_id: NodeId,
+        host_indices: torch.Tensor,
+        comp_xfers: dict[ComponentType, list[PoolTransfer]],
+    ) -> None:
+        """Commit a successful backup to the node."""
+        node = self.node_by_id(node_id)
+        kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=host_indices)
+        self.components[BASE_COMPONENT_TYPE].commit_hicache_transfer(
+            node,
+            CacheTransferPhase.BACKUP_HOST,
+            transfers=[kv_xfer],
+        )
+        for ct, xfers in comp_xfers.items():
+            self.components[ct].commit_hicache_transfer(
+                node,
+                CacheTransferPhase.BACKUP_HOST,
+                transfers=xfers,
+            )
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         key = params.key

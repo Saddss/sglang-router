@@ -1119,7 +1119,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # Stop the chain at the first failed backup.
             if host_indices is None:
                 return 0
-            self._commit_backup(target, host_indices, comp_xfers)
+            self.tree_core.commit_backup(target.id, host_indices, comp_xfers)
             lock_params = None
             if not write_back:
                 lock_params = self.inc_lock_ref(target.id).to_dec_params()
@@ -1156,21 +1156,6 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.cache_controller.write(
             device_value, node_id=node.id, extra_pools=aux_xfers or None
         )
-
-    def _commit_backup(self, node, host_indices, comp_xfers) -> None:
-        """Commit successful backup onto the node."""
-        kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=host_indices)
-        self.components[BASE_COMPONENT_TYPE].commit_hicache_transfer(
-            node,
-            CacheTransferPhase.BACKUP_HOST,
-            transfers=[kv_xfer],
-        )
-        for ct, xfers in comp_xfers.items():
-            self.components[ct].commit_hicache_transfer(
-                node,
-                CacheTransferPhase.BACKUP_HOST,
-                transfers=xfers,
-            )
 
     def _track_write_through_node(
         self,

@@ -23,7 +23,9 @@ if TYPE_CHECKING:
         MatchPrefixParams,
         MatchResult,
     )
+    from sglang.srt.mem_cache.hicache_storage import PoolTransfer
     from sglang.srt.mem_cache.unified_cache.radix_tree_core import UnifiedTreeNode
+    from sglang.srt.mem_cache.unified_cache_components import ComponentType
 
 
 class RadixTreeCoreInterface(ABC):
@@ -128,4 +130,14 @@ class RadixTreeCoreInterface(ABC):
     @abstractmethod
     def take_events(self) -> list:
         """Drain and return the buffered KV-cache placement events."""
+        ...
+
+    @abstractmethod
+    def commit_backup(
+        self,
+        node_id: NodeId,
+        host_indices: torch.Tensor,
+        comp_xfers: dict[ComponentType, list[PoolTransfer]],
+    ) -> None:
+        """Commit a successful backup to the node."""
         ...
