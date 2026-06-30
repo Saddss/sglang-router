@@ -54,7 +54,6 @@ from sglang.srt.mem_cache.unified_cache_components import (
     CacheTransferPhase,
     ComponentType,
     EvictLayer,
-    LRURefreshPhase,
     TreeComponent,
 )
 from sglang.srt.observability.metrics_collector import (
@@ -373,17 +372,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def insert(self, params: InsertParams) -> InsertResult:
         if self.disable:
             return InsertResult(prefix_len=0)
-
-        key = params.key
-        value = params.value
-        key, value = key.maybe_to_bigram_view(self.tree_core.is_eagle, value)
-        key = key.page_aligned(self.page_size)
-        if value is not None:
-            value = value[: len(key)]
-        else:
-            value = torch.tensor(key.token_ids[: len(key)], dtype=torch.int64)
-
-        result = self._insert_helper(self.root_node, key, value, params)
+        result = self.tree_core.insert(params)
         self._apply_controller_actions(result.controller_actions)
         return result
 
@@ -651,144 +640,6 @@ class UnifiedRadixCache(BasePrefixCache):
             self._execute_and_commit_kv_backup(action)
         else:
             raise AssertionError(f"unhandled ControllerAction: {type(action).__name__}")
-
-    def _insert_helper(
-        self,
-        node: UnifiedTreeNode,
-        key: RadixKey,
-        value: torch.Tensor,
-        params: InsertParams,
-    ) -> InsertResult:
-        priority = params.priority
-        if priority is None:
-            priority = 0
-        self.tree_core._touch_node(node)
-        node.priority = max(node.priority, priority)
-        if len(key) == 0:
-            return InsertResult(prefix_len=0, mamba_exist=True)
-
-        child_key = key.child_key(self.page_size)
-        total_prefix_length = 0
-        controller_actions: list[ControllerAction] = []
-        # Trigger backup from the deepest threshold-crossing node.
-        backup_node: Optional[UnifiedTreeNode] = None
-        # Collect unreferenced device KV values during the walk.
-        device_kv_to_free: list[torch.Tensor] = []
-        while len(key) > 0 and child_key in node.children:
-            node = node.children[child_key]
-            self.tree_core._touch_node(node)
-            prefix_len = node.key.match(key, page_size=self.page_size)
-            if prefix_len < len(node.key):
-                node, action = self.tree_core._split_node(node.key, node, prefix_len)
-                if action is not None:
-                    controller_actions.append(action)
-            node.priority = max(node.priority, priority)
-
-            if node.evicted:
-                self.tree_core._unevict_node_on_insert(node, value[:prefix_len])
-                # FULL was restored from the request's fresh KV. Aux
-                # components (e.g. SWA) may still hold tombstones and need
-                # to rebuild their value from the same slice.
-                for component in self.tree_core._components_tuple:
-                    if component.component_type == BASE_COMPONENT_TYPE:
-                        continue
-                    component.recover_after_unevict(
-                        node=node,
-                        prefix_len=prefix_len,
-                        total_prefix_len=total_prefix_length,
-                        params=params,
-                        controller_actions=controller_actions,
-                    )
-            else:
-                value_slice = value[:prefix_len]
-                consumed_from = prefix_len
-                # Let each component claim ownership of overlapping KV slots
-                for component in self.tree_core._components_tuple:
-                    comp_consumed_from = component.update_component_on_insert_overlap(
-                        node=node,
-                        prefix_len=prefix_len,
-                        total_prefix_len=total_prefix_length,
-                        value_slice=value_slice,
-                        params=params,
-                        controller_actions=controller_actions,
-                    )
-                    consumed_from = min(consumed_from, comp_consumed_from)
-
-                dup_start = max(0, params.prev_prefix_len - total_prefix_length)
-                if dup_start < consumed_from:
-                    device_kv_to_free.append(value_slice[dup_start:consumed_from])
-
-            if self.tree_core._inc_hit_count_and_check(node, params.chunked):
-                backup_node = node
-            total_prefix_length += prefix_len
-            key = key[prefix_len:]
-            value = value[prefix_len:]
-            if len(key):
-                child_key = key.child_key(self.page_size)
-
-        is_new_leaf = False
-        # Create new leaf for remaining suffix
-        if len(key):
-            if any(
-                comp.should_skip_leaf_creation(
-                    total_prefix_len=total_prefix_length,
-                    key_len=len(key),
-                    params=params,
-                )
-                for comp in self.tree_core._components_tuple
-            ):
-                # TODO: When leaf creation is skipped, We should release all component
-                # resources here or propagate a flag so that
-                # cleanup_after_caching_req can free them properly.
-                device_kv_to_free.append(value)
-                controller_actions.append(FreeDeviceKV(device_kv_to_free))
-                if backup_node is not None:
-                    controller_actions.append(
-                        self.tree_core._build_backup_kv_action(backup_node)
-                    )
-                return InsertResult(
-                    prefix_len=total_prefix_length,
-                    controller_actions=controller_actions,
-                )
-            target_node = self.tree_core._add_new_node(
-                node, key, value, priority=priority
-            )
-            is_new_leaf = True
-        else:
-            target_node = node
-
-        # Finalize: let each component attach its data to the target node.
-        # e.g. Mamba attaches mamba_value to the leaf node
-        if device_kv_to_free:
-            controller_actions.append(FreeDeviceKV(device_kv_to_free))
-        result = InsertResult(
-            prefix_len=total_prefix_length, controller_actions=controller_actions
-        )
-        for component in self.tree_core._components_tuple:
-            component.commit_insert_component_data(
-                node=target_node,
-                is_new_leaf=is_new_leaf,
-                params=params,
-                result=result,
-            )
-
-        if target_node is not self.root_node:
-            for component in self.tree_core._components_tuple:
-                if component.component_type == BASE_COMPONENT_TYPE:
-                    continue
-                component.refresh_lru(
-                    LRURefreshPhase.INSERT_END, target_node, self.root_node
-                )
-
-        if is_new_leaf and self.tree_core._inc_hit_count_and_check(
-            target_node, params.chunked
-        ):
-            backup_node = target_node
-        if backup_node is not None:
-            controller_actions.append(
-                self.tree_core._build_backup_kv_action(backup_node)
-            )
-        return result
 
     def _insert_helper_host(
         self,

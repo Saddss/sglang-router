@@ -20,6 +20,8 @@ if TYPE_CHECKING:
         DecLockRefParams,
         DecLockRefResult,
         IncLockRefResult,
+        InsertParams,
+        InsertResult,
         MatchPrefixParams,
         MatchResult,
     )
@@ -125,6 +127,11 @@ class RadixTreeCoreInterface(ABC):
     @abstractmethod
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         """Match a key against the tree; returns device indices + boundary NodeIds."""
+        ...
+
+    @abstractmethod
+    def insert(self, params: InsertParams) -> InsertResult:
+        """Insert device values to the tree per the provided key."""
         ...
 
     @abstractmethod
