@@ -1065,7 +1065,8 @@ class UnifiedRadixCache(BasePrefixCache):
         written = 0
         # Backup ancestors first.
         for target in reversed(chain):
-            device_value, comp_xfers, sidecar_xfers = self._build_backup_spec(target)
+            device_value, comp_xfers = self._build_backup_spec(target)
+            sidecar_xfers = self._build_backup_sidecar(device_value, comp_xfers)
             host_indices = self._do_backup_io(
                 target, device_value, comp_xfers, sidecar_xfers
             )
@@ -1081,9 +1082,8 @@ class UnifiedRadixCache(BasePrefixCache):
         return written
 
     def _build_backup_spec(self, node: UnifiedTreeNode):
-        """Gather information to define Backup action."""
+        """Gather device value backup spec."""
         device_value = node.component_data[BASE_COMPONENT_TYPE].value
-        kv_xfer = PoolTransfer(name=PoolName.KV, device_indices=device_value)
         comp_xfers: dict[ComponentType, list] = {}
         for comp in self.tree_core._components_tuple:
             if comp.component_type == BASE_COMPONENT_TYPE:
@@ -1091,10 +1091,14 @@ class UnifiedRadixCache(BasePrefixCache):
             t = comp.build_hicache_transfers(node, CacheTransferPhase.BACKUP_HOST)
             if t:
                 comp_xfers[comp.component_type] = t
-        sidecar_xfers = self._build_sidecar_transfers(
+        return device_value, comp_xfers
+
+    def _build_backup_sidecar(self, device_value, comp_xfers):
+        """Gather sidecar transfer spec."""
+        kv_xfer = PoolTransfer(name=PoolName.KV, device_indices=device_value)
+        return self._build_sidecar_transfers(
             CacheTransferPhase.BACKUP_HOST, kv_xfer, comp_xfers
         )
-        return device_value, comp_xfers, sidecar_xfers
 
     def _do_backup_io(self, node, device_value, comp_xfers, sidecar_xfers):
         """Execute Backup action."""
@@ -1115,7 +1119,7 @@ class UnifiedRadixCache(BasePrefixCache):
         node: UnifiedTreeNode,
         lock_params: Optional[DecLockRefParams],
     ) -> None:
-        node.write_through_pending_id = node.id
+        self.tree_core.mark_write_through_pending(node.id)
         self.ongoing_write_through[node.id] = _OngoingWriteThrough(
             node.id, lock_params, [node.id]
         )

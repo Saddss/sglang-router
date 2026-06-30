@@ -133,6 +133,11 @@ class RadixTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
+    def mark_write_through_pending(self, node_id: NodeId) -> None:
+        """Mark a node as having an in-flight write-through backup."""
+        ...
+
+    @abstractmethod
     def commit_backup(
         self,
         node_id: NodeId,

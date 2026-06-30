@@ -554,6 +554,11 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
     def set_hicache_enabled(self) -> None:
         self.enable_hicache = True
 
+    def mark_write_through_pending(self, node_id: NodeId) -> None:
+        """Mark a node as having an in-flight write-through backup."""
+        node = self.node_by_id(node_id)
+        node.write_through_pending_id = node_id
+
     def commit_backup(
         self,
         node_id: NodeId,
