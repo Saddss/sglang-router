@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING, NamedTuple
 if TYPE_CHECKING:
     import torch
 
+    from sglang.srt.mem_cache.hicache_storage import PoolTransfer
     from sglang.srt.mem_cache.unified_cache.radix_tree_core_interface import NodeId
+    from sglang.srt.mem_cache.unified_cache_components import ComponentType
 
 
 class ReplaceWriteThroughOnNodeSplit(NamedTuple):
@@ -32,4 +34,18 @@ class FreeDeviceKV(NamedTuple):
     indices: list[torch.Tensor]
 
 
-ControllerAction = ReplaceWriteThroughOnNodeSplit | FreeDeviceKV
+class BackupKVSpec(NamedTuple):
+    """One node's device->host backup transfer spec."""
+
+    node_id: NodeId
+    device_value: torch.Tensor
+    comp_xfers: dict[ComponentType, list[PoolTransfer]]
+
+
+class BackupKV(NamedTuple):
+    """Back up a node and its unbacked ancestors from device to host (write-through)."""
+
+    specs: list[BackupKVSpec]
+
+
+ControllerAction = ReplaceWriteThroughOnNodeSplit | FreeDeviceKV | BackupKV

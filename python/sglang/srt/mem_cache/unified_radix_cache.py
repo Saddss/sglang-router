@@ -33,6 +33,8 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.controller_action import (
+    BackupKV,
+    BackupKVSpec,
     ControllerAction,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
@@ -653,6 +655,8 @@ class UnifiedRadixCache(BasePrefixCache):
         elif isinstance(action, FreeDeviceKV):
             for indices in action.indices:
                 self.token_to_kv_pool_allocator.free(indices)
+        elif isinstance(action, BackupKV):
+            self._execute_and_commit_kv_backup(action)
         else:
             raise AssertionError(f"unhandled ControllerAction: {type(action).__name__}")
 
@@ -673,6 +677,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
         child_key = key.child_key(self.page_size)
         total_prefix_length = 0
+        controller_actions: list[ControllerAction] = []
+        # Trigger backup from the deepest threshold-crossing node.
+        backup_node: Optional[UnifiedTreeNode] = None
         # Collect unreferenced device KV values during the walk.
         device_kv_to_free: list[torch.Tensor] = []
         while len(key) > 0 and child_key in node.children:
@@ -716,7 +723,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     device_kv_to_free.append(value_slice[dup_start:consumed_from])
 
             if self.tree_core._inc_hit_count_and_check(node, params.chunked):
-                self.write_backup(node)
+                backup_node = node
             total_prefix_length += prefix_len
             key = key[prefix_len:]
             value = value[prefix_len:]
@@ -738,9 +745,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 # resources here or propagate a flag so that
                 # cleanup_after_caching_req can free them properly.
                 device_kv_to_free.append(value)
+                controller_actions.append(FreeDeviceKV(device_kv_to_free))
+                if backup_node is not None:
+                    controller_actions.append(self.build_backup_kv_action(backup_node))
                 return InsertResult(
                     prefix_len=total_prefix_length,
-                    controller_actions=[FreeDeviceKV(device_kv_to_free)],
+                    controller_actions=controller_actions,
                 )
             target_node = self.tree_core._add_new_node(
                 node, key, value, priority=priority
@@ -751,9 +761,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Finalize: let each component attach its data to the target node.
         # e.g. Mamba attaches mamba_value to the leaf node
-        controller_actions = (
-            [FreeDeviceKV(device_kv_to_free)] if device_kv_to_free else []
-        )
+        if device_kv_to_free:
+            controller_actions.append(FreeDeviceKV(device_kv_to_free))
         result = InsertResult(
             prefix_len=total_prefix_length, controller_actions=controller_actions
         )
@@ -776,7 +785,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if is_new_leaf and self.tree_core._inc_hit_count_and_check(
             target_node, params.chunked
         ):
-            self.write_backup(target_node)
+            backup_node = target_node
+        if backup_node is not None:
+            controller_actions.append(self.build_backup_kv_action(backup_node))
         return result
 
     def _insert_helper_host(
@@ -1054,9 +1065,15 @@ class UnifiedRadixCache(BasePrefixCache):
         """Backup a node's data from device to host (D->H)."""
         if self.cache_controller is None:
             return 0
+        return self._execute_and_commit_kv_backup(
+            self.build_backup_kv_action(node, write_back), write_back
+        )
 
+    def build_backup_kv_action(
+        self, node: UnifiedTreeNode, write_back: bool = False
+    ) -> BackupKV:
+        """Build the backup action for a node and its unbacked ancestors."""
         # Backup invariant (write-through): parent must be backuped first.
-        # Collect all non-backuped ancestors.
         chain = [node]
         if not write_back:
             ancestor = node.parent
@@ -1067,23 +1084,29 @@ class UnifiedRadixCache(BasePrefixCache):
             ):
                 chain.append(ancestor)
                 ancestor = ancestor.parent
-
-        written = 0
-        # Backup ancestors first.
-        for target in reversed(chain):
+        specs = []
+        for target in reversed(chain):  # ancestors first
             device_value, comp_xfers = self._build_backup_spec(target)
+            specs.append(BackupKVSpec(target.id, device_value, comp_xfers))
+        return BackupKV(specs)
+
+    def _execute_and_commit_kv_backup(
+        self, action: BackupKV, write_back: bool = False
+    ) -> int:
+        """Run a backup action top-down, stopping at the first failed backup."""
+        written = 0
+        for node_id, device_value, comp_xfers in action.specs:
             sidecar_xfers = self._build_backup_sidecar(device_value, comp_xfers)
-            host_indices = self._do_backup_io(
-                target, device_value, comp_xfers, sidecar_xfers
+            host_indices = self._execute_kv_backup(
+                node_id, device_value, comp_xfers, sidecar_xfers
             )
-            # Stop the chain at the first failed backup.
             if host_indices is None:
                 return 0
-            self.tree_core.commit_backup(target.id, host_indices, comp_xfers)
+            self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
             lock_params = None
             if not write_back:
-                lock_params = self.inc_lock_ref(target.id).to_dec_params()
-            self._track_write_through_node(target, lock_params)
+                lock_params = self.inc_lock_ref(node_id).to_dec_params()
+            self._track_write_through_node(node_id, lock_params)
             written = len(host_indices)
         return written
 
@@ -1106,7 +1129,7 @@ class UnifiedRadixCache(BasePrefixCache):
             CacheTransferPhase.BACKUP_HOST, kv_xfer, comp_xfers
         )
 
-    def _do_backup_io(self, node, device_value, comp_xfers, sidecar_xfers):
+    def _execute_kv_backup(self, node_id, device_value, comp_xfers, sidecar_xfers):
         """Execute Backup action."""
         kv_tokens = len(device_value)
         host_avail = self.cache_controller.mem_pool_host.available_size()
@@ -1117,17 +1140,17 @@ class UnifiedRadixCache(BasePrefixCache):
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
         return self.cache_controller.write(
-            device_value, node_id=node.id, extra_pools=aux_xfers or None
+            device_value, node_id=node_id, extra_pools=aux_xfers or None
         )
 
     def _track_write_through_node(
         self,
-        node: UnifiedTreeNode,
+        node_id: NodeId,
         lock_params: Optional[DecLockRefParams],
     ) -> None:
-        self.tree_core.mark_write_through_pending(node.id)
-        self.ongoing_write_through[node.id] = _OngoingWriteThrough(
-            node.id, lock_params, [node.id]
+        self.tree_core.mark_write_through_pending(node_id)
+        self.ongoing_write_through[node_id] = _OngoingWriteThrough(
+            node_id, lock_params, [node_id]
         )
 
     def _replace_pending_write_through_node(
