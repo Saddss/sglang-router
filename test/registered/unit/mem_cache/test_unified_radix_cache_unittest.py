@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from array import array
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Optional
 from unittest import mock
@@ -148,11 +149,13 @@ class _FakeFullComponent(TreeComponent):
         return None
 
     def evict_component(
-        self, node, target: EvictLayer = EvictLayer.DEVICE
+        self, node, device_frees, target: EvictLayer = EvictLayer.DEVICE
     ) -> tuple[int, int]:
         return 0, 0
 
-    def drive_eviction(self, params: EvictParams, tracker: dict[ComponentType, int]):
+    def drive_eviction(
+        self, params: EvictParams, tracker: dict[ComponentType, int], device_frees
+    ):
         return None
 
     def acquire_component_lock(self, node, result):
@@ -1278,7 +1281,11 @@ class UnifiedRadixCacheSuite:
         old_full_value = node.component_data[ComponentType.FULL].value.clone()
         swa_component = tree.components[ComponentType.SWA]
         tracker = {ct: 0 for ct in tree.tree_components}
-        tree._evict_component_and_detach_lru(node, swa_component, tracker=tracker)
+        device_frees = defaultdict(list)
+        tree._evict_component_and_detach_lru(
+            node, swa_component, tracker=tracker, device_frees=device_frees
+        )
+        tree._drain_device_frees(device_frees)
         self.assertIsNone(node.component_data[ComponentType.SWA].value)
 
         lock_result = tree.inc_lock_ref(last_device_node)
@@ -1484,16 +1491,24 @@ class UnifiedRadixCacheSuite:
         self.assertEqual(full_cd.lock_ref, 0, "Full unlocked")
 
         tracker = {ct: 0 for ct in tree.tree_components}
+        device_frees = defaultdict(list)
         tree._evict_component_and_detach_lru(
             node_a,
             tree.components[ComponentType.SWA],
             target=EvictLayer.DEVICE,
             tracker=tracker,
+            device_frees=device_frees,
         )
+        tree._drain_device_frees(device_frees)
         # No higher-or-equal tier pins the node, so even with early-release on
         # the stranded Mamba lock must trip the hard-invariant assert.
         with self.assertRaises(AssertionError):
-            tree._cascade_evict(node_a, tree.components[ComponentType.SWA], tracker)
+            tree._cascade_evict(
+                node_a,
+                tree.components[ComponentType.SWA],
+                tracker,
+                device_frees=defaultdict(list),
+            )
 
         # Clean up the forced lock so teardown/sanity is consistent.
         tree.components[ComponentType.MAMBA].release_component_lock(
@@ -1528,16 +1543,24 @@ class UnifiedRadixCacheSuite:
         self.assertEqual(full_cd.lock_ref, 0, "Full unlocked")
 
         tracker = {ct: 0 for ct in tree.tree_components}
+        device_frees = defaultdict(list)
         tree._evict_component_and_detach_lru(
             node_a,
             tree.components[ComponentType.SWA],
             target=EvictLayer.DEVICE,
             tracker=tracker,
+            device_frees=device_frees,
         )
+        tree._drain_device_frees(device_frees)
         # No higher-or-equal tier pins the node, so even with early-release on
         # the stranded Mamba lock must trip the hard-invariant assert.
         with self.assertRaises(AssertionError):
-            tree._cascade_evict(node_a, tree.components[ComponentType.SWA], tracker)
+            tree._cascade_evict(
+                node_a,
+                tree.components[ComponentType.SWA],
+                tracker,
+                device_frees=defaultdict(list),
+            )
 
         # Clean up the forced lock so teardown/sanity is consistent.
         tree.components[ComponentType.MAMBA].release_component_lock(
@@ -1584,7 +1607,9 @@ class UnifiedRadixCacheSuite:
             self._simulate_backup(tree, desc)
             self.assertTrue(desc.backuped, "desc must be backuped before demote")
             tracker = {ct: 0 for ct in tree.tree_components}
-            tree._evict_to_host(desc, tracker)
+            device_frees = defaultdict(list)
+            tree._evict_to_host(desc, tracker, device_frees=device_frees)
+            tree._drain_device_frees(device_frees)
             self.assertTrue(desc.evicted, "desc should be D->H demoted")
             self.assertIsNone(desc.component_data[ComponentType.FULL].value)
 
@@ -2022,7 +2047,9 @@ class UnifiedRadixCacheSuite:
 
         tracker = {ct: 0 for ct in tree.tree_components}
 
-        tree._iteratively_delete_tombstone_leaf(deleted, tracker)
+        device_frees = defaultdict(list)
+        tree._iteratively_delete_tombstone_leaf(deleted, tracker, device_frees)
+        tree._drain_device_frees(device_frees)
 
         self.assertIn(parent_key, tree.root_node.children)
         self.assertIs(tree.root_node.children[parent_key], parent)
@@ -2947,15 +2974,19 @@ class UnifiedRadixCacheSuite:
         self.assertFalse(node.evicted)
 
         tracker = {c: 0 for c in tree.tree_components}
+        device_frees = defaultdict(list)
         with mock.patch.object(tree, "write_backup", return_value=0):
-            tree._evict_device_leaf(node, tracker)
+            tree._evict_device_leaf(node, tracker, device_frees)
+        tree._drain_device_frees(device_frees)
 
         self.assertFalse(node.evicted)
         self.assertIsNotNone(node.component_data[ct].value)
         self.assertIsNone(node.component_data[ct].host_value)
 
         with self.assertRaises(AssertionError):
-            tree._evict_to_host(node, {c: 0 for c in tree.tree_components})
+            tree._evict_to_host(
+                node, {c: 0 for c in tree.tree_components}, defaultdict(list)
+            )
 
         tree.sanity_check()
 

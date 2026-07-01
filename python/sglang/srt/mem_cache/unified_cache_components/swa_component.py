@@ -379,6 +379,7 @@ class SWAComponent(TreeComponent):
     def evict_component(
         self,
         node: UnifiedTreeNode,
+        device_frees: dict[ComponentType, list[torch.Tensor]],
         target: EvictLayer = EvictLayer.DEVICE,
     ) -> tuple[int, int]:
         ct = self.component_type
@@ -391,7 +392,7 @@ class SWAComponent(TreeComponent):
             # Pass full indices to free_swa so slots with no SWA pair are
             # skipped. Freeing swa_value directly would double free those
             # entries since they all map to the same sentinel slot.
-            self.cache.token_to_kv_pool_allocator.free_swa(
+            device_frees[self.component_type].append(
                 node.component_data[BASE_COMPONENT_TYPE].value
             )
             freed = len(cd.value)
@@ -423,7 +424,10 @@ class SWAComponent(TreeComponent):
         return 0 if is_leaf else 1
 
     def drive_eviction(
-        self, params: EvictParams, tracker: dict[ComponentType, int]
+        self,
+        params: EvictParams,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         request = params.swa_num_tokens
         ct = self.component_type
@@ -434,7 +438,7 @@ class SWAComponent(TreeComponent):
             if x in self.cache.evictable_device_leaves:
                 # D-leaf: atomic eviction of all components
                 x_next = lru.get_prev_no_lock(x)
-                self.cache._evict_device_leaf(x, tracker)
+                self.cache._evict_device_leaf(x, tracker, device_frees=device_frees)
                 if not lru.in_list(x_next):
                     x_next = lru.get_lru_no_lock()
                 x = x_next
@@ -442,9 +446,13 @@ class SWAComponent(TreeComponent):
                 # Internal: tombstone SWA + cascade
                 x_next = lru.get_prev_no_lock(x)
                 self.cache._evict_component_and_detach_lru(
-                    x, self, target=EvictLayer.DEVICE, tracker=tracker
+                    x,
+                    self,
+                    target=EvictLayer.DEVICE,
+                    tracker=tracker,
+                    device_frees=device_frees,
                 )
-                self.cache._cascade_evict(x, self, tracker)
+                self.cache._cascade_evict(x, self, tracker, device_frees=device_frees)
                 x = x_next
 
     def acquire_component_lock(
@@ -548,7 +556,8 @@ class SWAComponent(TreeComponent):
     def release_window_lock(
         self,
         node: UnifiedTreeNode,
-        swa_uuid_for_lock: Optional[int] = None,
+        swa_uuid_for_lock: Optional[int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """Early-release the SWA lock along [node, swa_uuid_for_lock] while
         leaving Full and Mamba locks intact.
@@ -581,7 +590,7 @@ class SWAComponent(TreeComponent):
                 self.cache.component_evictable_size_[ct] += key_len
                 if self.cache.tree_core._is_device_leaf(cur):
                     self.cache._evict_component_and_detach_lru(
-                        cur, self, target=EvictLayer.DEVICE
+                        cur, self, target=EvictLayer.DEVICE, device_frees=device_frees
                     )
 
             if swa_uuid_for_lock and cd.metadata.get("uuid") == swa_uuid_for_lock:
@@ -861,7 +870,10 @@ class SWAComponent(TreeComponent):
             self._release_swa_host(host_indices[: pos - loaded_start])
 
     def drive_host_eviction(
-        self, num_tokens: int, tracker: dict[ComponentType, int]
+        self,
+        num_tokens: int,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """Evict SWA host resources.
         Internal nodes: private tombstone (free SWA host only).
@@ -873,11 +885,17 @@ class SWAComponent(TreeComponent):
             x_next = host_lru.get_prev_no_host_lock(x)
             cd = x.component_data[ct]
             if x in self.cache.evictable_host_leaves:
-                self.cache._evict_host_leaf(x, tracker)
+                self.cache._evict_host_leaf(x, tracker, device_frees)
             else:
                 assert cd.host_value is not None
                 self.cache._evict_component_and_detach_lru(
-                    x, self, target=EvictLayer.HOST, tracker=tracker
+                    x,
+                    self,
+                    target=EvictLayer.HOST,
+                    tracker=tracker,
+                    device_frees=device_frees,
                 )
-                self.cache._cascade_evict(x, self, tracker, target=EvictLayer.HOST)
+                self.cache._cascade_evict(
+                    x, self, tracker, device_frees=device_frees, target=EvictLayer.HOST
+                )
             x = x_next

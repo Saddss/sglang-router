@@ -252,6 +252,7 @@ class TreeComponent(ABC):
     def evict_component(
         self,
         node: UnifiedTreeNode,
+        device_frees: dict[ComponentType, list[torch.Tensor]],
         target: EvictLayer = EvictLayer.DEVICE,
     ) -> tuple[int, int]:
         """Free this component's KV resources on a node being evicted.
@@ -296,7 +297,10 @@ class TreeComponent(ABC):
 
     @abstractmethod
     def drive_eviction(
-        self, params: EvictParams, tracker: dict[ComponentType, int]
+        self,
+        params: EvictParams,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """Drive eviction from this component's LRU list.
         Each component extracts its own request from params, walks its own
@@ -417,7 +421,10 @@ class TreeComponent(ABC):
         pass
 
     def drive_host_eviction(
-        self, num_tokens: int, tracker: dict[ComponentType, int]
+        self,
+        num_tokens: int,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """Evict from this component's host-side resources.
         Called by HostPoolGroup when the host pool is full.

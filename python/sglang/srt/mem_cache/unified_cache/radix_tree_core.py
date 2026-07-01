@@ -366,7 +366,8 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
     def dec_swa_lock_only(
         self,
         node_id: NodeId,
-        swa_uuid_for_lock: Optional[int] = None,
+        swa_uuid_for_lock: Optional[int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """Early-release the SWA portion of a request's tree lock, plus any
         strictly-lower-priority locks (e.g. Mamba) co-located on the node."""
@@ -374,7 +375,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         swa_component = self.components.get(ComponentType.SWA)
         if swa_component is None:
             return
-        swa_component.release_window_lock(node, swa_uuid_for_lock)
+        swa_component.release_window_lock(node, swa_uuid_for_lock, device_frees)
 
         # Drop strictly-lower-priority locks (e.g. Mamba) co-located on the node.
         swa_priority = swa_component.eviction_priority(is_leaf=False)

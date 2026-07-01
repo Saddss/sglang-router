@@ -166,6 +166,7 @@ class MambaComponent(TreeComponent):
     def evict_component(
         self,
         node: UnifiedTreeNode,
+        device_frees: dict[ComponentType, list[torch.Tensor]],
         target: EvictLayer = EvictLayer.DEVICE,
     ) -> tuple[int, int]:
         cd = node.component_data[self.component_type]
@@ -174,7 +175,7 @@ class MambaComponent(TreeComponent):
 
         # Device layer
         if EvictLayer.DEVICE in target and cd.value is not None:
-            self.cache.req_to_token_pool.mamba_allocator.free(cd.value)
+            device_frees[self.component_type].append(cd.value)
             freed = len(cd.value)
             self.cache.component_evictable_size_[self.component_type] -= freed
             cd.value = None
@@ -201,7 +202,10 @@ class MambaComponent(TreeComponent):
         return freed, host_freed
 
     def drive_eviction(
-        self, params: EvictParams, tracker: dict[ComponentType, int]
+        self,
+        params: EvictParams,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         request = params.mamba_num
         ct = self.component_type
@@ -212,7 +216,7 @@ class MambaComponent(TreeComponent):
             if x in self.cache.evictable_device_leaves:
                 # D-leaf: atomic eviction of all components
                 x_next = lru.get_prev_no_lock(x)
-                self.cache._evict_device_leaf(x, tracker)
+                self.cache._evict_device_leaf(x, tracker, device_frees=device_frees)
                 if not lru.in_list(x_next):
                     x_next = lru.get_lru_no_lock()
                 x = x_next
@@ -220,9 +224,13 @@ class MambaComponent(TreeComponent):
                 # Internal: tombstone Mamba + cascade
                 x_next = lru.get_prev_no_lock(x)
                 self.cache._evict_component_and_detach_lru(
-                    x, self, target=EvictLayer.DEVICE, tracker=tracker
+                    x,
+                    self,
+                    target=EvictLayer.DEVICE,
+                    tracker=tracker,
+                    device_frees=device_frees,
                 )
-                self.cache._cascade_evict(x, self, tracker)
+                self.cache._cascade_evict(x, self, tracker, device_frees=device_frees)
                 x = x_next
 
     def acquire_component_lock(
@@ -534,7 +542,10 @@ class MambaComponent(TreeComponent):
                 insert_result.mamba_exist = False
 
     def drive_host_eviction(
-        self, num_tokens: int, tracker: dict[ComponentType, int]
+        self,
+        num_tokens: int,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """Evict mamba host resources.
         Internal nodes: private tombstone (free host mamba only).
@@ -547,13 +558,19 @@ class MambaComponent(TreeComponent):
             cd = x.component_data[ct]
             if x in self.cache.evictable_host_leaves:
                 # Host leaf: atomic eviction (all components host + delete)
-                self.cache._evict_host_leaf(x, tracker)
+                self.cache._evict_host_leaf(x, tracker, device_frees)
             else:
                 # Internal: tombstone Mamba + cascade
                 assert cd.host_value is not None
                 self.cache._evict_component_and_detach_lru(
-                    x, self, target=EvictLayer.HOST, tracker=tracker
+                    x,
+                    self,
+                    target=EvictLayer.HOST,
+                    tracker=tracker,
+                    device_frees=device_frees,
                 )
-                self.cache._cascade_evict(x, self, tracker, target=EvictLayer.HOST)
+                self.cache._cascade_evict(
+                    x, self, tracker, device_frees=device_frees, target=EvictLayer.HOST
+                )
                 self.cache.tree_core._update_evictable_leaf_sets(x)
             x = x_next

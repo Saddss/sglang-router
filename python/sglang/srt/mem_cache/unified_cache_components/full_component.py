@@ -37,13 +37,6 @@ class FullComponent(TreeComponent):
 
     def __init__(self, cache, params):
         super().__init__(cache, params)
-        allocator = cache.token_to_kv_pool_allocator
-        # When SWA is present, only free full-attention KV here;
-        # SWA KV will be freed by cascade via SWAComponent.evict_component.
-        if ComponentType.SWA in cache.tree_components:
-            self._free_full = allocator.full_attn_allocator.free
-        else:
-            self._free_full = allocator.free
         # HiCache state: set to host KV pool when HiCache enabled
         self._full_kv_pool_host = None
 
@@ -103,6 +96,7 @@ class FullComponent(TreeComponent):
     def evict_component(
         self,
         node: UnifiedTreeNode,
+        device_frees: dict[ComponentType, list[torch.Tensor]],
         target: EvictLayer = EvictLayer.DEVICE,
     ) -> tuple[int, int]:
         cd = node.component_data[self.component_type]
@@ -111,7 +105,7 @@ class FullComponent(TreeComponent):
 
         # Device layer
         if EvictLayer.DEVICE in target and cd.value is not None:
-            self._free_full(cd.value)
+            device_frees[self.component_type].append(cd.value)
             freed = len(cd.value)
             self.cache.component_evictable_size_[self.component_type] -= freed
             # NOTE: cd.value = None is deferred to _cascade_evict (Full as trigger)
@@ -130,7 +124,10 @@ class FullComponent(TreeComponent):
         return 0 if is_leaf else 2
 
     def drive_eviction(
-        self, params: EvictParams, tracker: dict[ComponentType, int]
+        self,
+        params: EvictParams,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         request = params.num_tokens
         heap = [
@@ -143,7 +140,7 @@ class FullComponent(TreeComponent):
             _, x = heapq.heappop(heap)
             if x not in self.cache.evictable_device_leaves:
                 continue
-            self.cache._evict_device_leaf(x, tracker)
+            self.cache._evict_device_leaf(x, tracker, device_frees=device_frees)
             if x.parent is not None and x.parent in self.cache.evictable_device_leaves:
                 heapq.heappush(
                     heap,
@@ -151,7 +148,10 @@ class FullComponent(TreeComponent):
                 )
 
     def drive_host_eviction(
-        self, num_tokens: int, tracker: dict[ComponentType, int]
+        self,
+        num_tokens: int,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """Evict host leaves to free KV host pool space."""
         heap = [
@@ -164,7 +164,7 @@ class FullComponent(TreeComponent):
             _, x = heapq.heappop(heap)
             if x not in self.cache.evictable_host_leaves:
                 continue
-            self.cache._evict_host_leaf(x, tracker)
+            self.cache._evict_host_leaf(x, tracker, device_frees)
             if x.parent is not None and x.parent in self.cache.evictable_host_leaves:
                 heapq.heappush(
                     heap,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import defaultdict
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Iterator, NamedTuple, Optional, TypeVar
 
@@ -384,9 +385,14 @@ class UnifiedRadixCache(BasePrefixCache):
             return EvictResult()
         start_time = time.perf_counter()
         tracker = {ct: 0 for ct in self.tree_components}
+        device_frees: dict[ComponentType, list[torch.Tensor]] = defaultdict(list)
 
         for component in self.tree_core._components_tuple:
-            component.drive_eviction(params=params, tracker=tracker)
+            component.drive_eviction(
+                params=params, tracker=tracker, device_frees=device_frees
+            )
+
+        self._drain_device_frees(device_frees)
 
         if (
             self.cache_controller is not None
@@ -429,7 +435,9 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> None:
         if self.disable:
             return
-        self.tree_core.dec_swa_lock_only(node_id, swa_uuid_for_lock)
+        device_frees: dict[ComponentType, list[torch.Tensor]] = defaultdict(list)
+        self.tree_core.dec_swa_lock_only(node_id, swa_uuid_for_lock, device_frees)
+        self._drain_device_frees(device_frees)
 
     def inc_host_lock_ref(self, node_id: NodeId) -> IncLockRefResult:
         if self.disable:
@@ -663,6 +671,14 @@ class UnifiedRadixCache(BasePrefixCache):
             else:
                 raise AssertionError(f"unhandled FreeComponentDeviceKV tier: {ct}")
 
+    def _drain_device_frees(
+        self, device_frees: dict[ComponentType, list[torch.Tensor]]
+    ) -> None:
+        # Free per component device slots.
+        # TODO(Jialin): migrate to a ControllerInterface API.
+        for ct, indices in device_frees.items():
+            self._apply_free_component_device_kv(FreeComponentDeviceKV(indices, ct))
+
     def _insert_helper_host(
         self,
         node: UnifiedTreeNode,
@@ -727,6 +743,7 @@ class UnifiedRadixCache(BasePrefixCache):
         node: UnifiedTreeNode,
         trigger: TreeComponent,
         tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
         target: EvictLayer = EvictLayer.DEVICE,
     ):
         """Cascade eviction from trigger to lower-or-equal priority components."""
@@ -760,7 +777,11 @@ class UnifiedRadixCache(BasePrefixCache):
                     if EvictLayer.HOST in target:
                         assert cd.host_lock_ref == 0
                     self._evict_component_and_detach_lru(
-                        node, comp, target=target, tracker=tracker
+                        node,
+                        comp,
+                        target=target,
+                        tracker=tracker,
+                        device_frees=device_frees,
                     )
 
         # Now that all components (including SWA which depends on Full.value)
@@ -784,10 +805,13 @@ class UnifiedRadixCache(BasePrefixCache):
         self,
         node: UnifiedTreeNode,
         comp: TreeComponent,
+        device_frees: dict[ComponentType, list[torch.Tensor]],
         target: EvictLayer = EvictLayer.DEVICE,
         tracker: Optional[dict[ComponentType, int]] = None,
     ) -> tuple[int, int]:
-        device_freed, host_freed = comp.evict_component(node, target=target)
+        device_freed, host_freed = comp.evict_component(
+            node, target=target, device_frees=device_frees
+        )
         if tracker is not None:
             if EvictLayer.DEVICE in target:
                 tracker[comp.component_type] += device_freed
@@ -807,7 +831,10 @@ class UnifiedRadixCache(BasePrefixCache):
         return device_freed, host_freed
 
     def _iteratively_delete_tombstone_leaf(
-        self, deleted_node: UnifiedTreeNode, tracker: dict[ComponentType, int]
+        self,
+        deleted_node: UnifiedTreeNode,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ):
         """Walk up from *deleted_node* and cascade-delete childless ancestors.
 
@@ -835,7 +862,11 @@ class UnifiedRadixCache(BasePrefixCache):
             for comp in self.components.values():
                 if comp.node_has_component_data(cur):
                     self._evict_component_and_detach_lru(
-                        cur, comp, target=EvictLayer.DEVICE, tracker=tracker
+                        cur,
+                        comp,
+                        target=EvictLayer.DEVICE,
+                        tracker=tracker,
+                        device_frees=device_frees,
                     )
 
             if has_host:
@@ -846,7 +877,11 @@ class UnifiedRadixCache(BasePrefixCache):
             for comp in self.components.values():
                 if comp.node_has_component_data(cur, target=EvictLayer.HOST):
                     self._evict_component_and_detach_lru(
-                        cur, comp, target=EvictLayer.HOST, tracker=tracker
+                        cur,
+                        comp,
+                        target=EvictLayer.HOST,
+                        tracker=tracker,
+                        device_frees=device_frees,
                     )
 
             self.evictable_host_leaves.discard(cur)
@@ -860,21 +895,30 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> int:
         """Evict host resources for a specific component to free host pool space."""
         tracker: dict[ComponentType, int] = {ct: 0 for ct in self.tree_components}
+        device_frees: dict[ComponentType, list[torch.Tensor]] = defaultdict(list)
         comp = self.components.get(component_type)
         if comp is not None:
-            comp.drive_host_eviction(num_tokens, tracker)
+            comp.drive_host_eviction(num_tokens, tracker, device_frees)
+        self._drain_device_frees(device_frees)
         return tracker[component_type]
 
     def _evict_to_host(
-        self, node: UnifiedTreeNode, tracker: Optional[dict[ComponentType, int]] = None
+        self,
+        node: UnifiedTreeNode,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """GPU→CPU demotion: release all device resources, node stays in tree."""
         assert not node.evicted and node.backuped
         trigger = self.components[BASE_COMPONENT_TYPE]
         self._evict_component_and_detach_lru(
-            node, trigger, target=EvictLayer.DEVICE, tracker=tracker
+            node,
+            trigger,
+            target=EvictLayer.DEVICE,
+            tracker=tracker,
+            device_frees=device_frees,
         )
-        self._cascade_evict(node, trigger, tracker)
+        self._cascade_evict(node, trigger, tracker, device_frees=device_frees)
         self.tree_core._record_remove_event(node, medium=StorageMedium.GPU)
 
         # after device eviction, insert aux components into host LRU.
@@ -884,7 +928,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core._update_evictable_leaf_sets(node.parent)
 
     def _evict_device_leaf(
-        self, node: UnifiedTreeNode, tracker: dict[ComponentType, int]
+        self,
+        node: UnifiedTreeNode,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """Evict a device leaf node, choosing the right strategy:
 
@@ -904,25 +951,34 @@ class UnifiedRadixCache(BasePrefixCache):
                 if written == 0:
                     return
                 self.writing_check(write_back=True)
-                self._evict_to_host(node, tracker)
+                self._evict_to_host(node, tracker, device_frees=device_frees)
                 return
             else:
                 # Write-through: node has no backup, delete entirely.
                 self.tree_core._record_remove_event(node, medium=StorageMedium.GPU)
                 for comp in self.tree_core._components_tuple:
                     self._evict_component_and_detach_lru(
-                        node, comp, target=EvictLayer.ALL, tracker=tracker
+                        node,
+                        comp,
+                        target=EvictLayer.ALL,
+                        tracker=tracker,
+                        device_frees=device_frees,
                     )
                 self.evictable_device_leaves.discard(node)
                 parent = node.parent
                 self._remove_leaf_from_parent(node)
                 self.tree_core._update_evictable_leaf_sets(parent)
-                self._iteratively_delete_tombstone_leaf(node, tracker)
+                self._iteratively_delete_tombstone_leaf(
+                    node, tracker, device_frees=device_frees
+                )
                 return
-        self._evict_to_host(node, tracker)
+        self._evict_to_host(node, tracker, device_frees=device_frees)
 
     def _evict_host_leaf(
-        self, node: UnifiedTreeNode, tracker: dict[ComponentType, int]
+        self,
+        node: UnifiedTreeNode,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """Atomically evict all components on a host leaf.
 
@@ -932,12 +988,16 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core._record_remove_event(node, medium=StorageMedium.CPU)
         for comp in self.tree_core._components_tuple:
             _, hf = self._evict_component_and_detach_lru(
-                node, comp, target=EvictLayer.ALL, tracker=None
+                node,
+                comp,
+                target=EvictLayer.ALL,
+                tracker=None,
+                device_frees=device_frees,
             )
             tracker[comp.component_type] += hf
         self.evictable_host_leaves.discard(node)
         self._remove_leaf_from_parent(node)
-        self._iteratively_delete_tombstone_leaf(node, tracker)
+        self._iteratively_delete_tombstone_leaf(node, tracker, device_frees)
 
     # ---- HiCache: Backup / LoadBack ----
 
