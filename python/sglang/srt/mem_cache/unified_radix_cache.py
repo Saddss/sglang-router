@@ -893,8 +893,24 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.inc_lock_ref(node_id)
         ancestor_lock_params = result.to_dec_params()
 
+        # Pre-allocate the CoW device mamba slot if needed.
+        if (
+            req is not None
+            and req.mamba_pool_idx is None
+            and self.supports_mamba()
+            and self.tree_core.load_back_mamba_needs_slot(node_id)
+        ):
+            dst = self.req_to_token_pool.mamba_allocator.alloc(1)
+            if dst is None:
+                self.evict(EvictParams(num_tokens=0, mamba_num=1))
+                dst = self.req_to_token_pool.mamba_allocator.alloc(1)
+                assert dst is not None, "Cannot alloc mamba for load_back"
+            req.mamba_pool_idx = dst[0]
+
         # Build the KV + per-component aux transfers.
-        kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
+        kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(
+            node_id, mamba_pool_idx=req.mamba_pool_idx if req is not None else None
+        )
         kv_tokens = len(kv_xfer.host_indices)
         sidecar_xfers = self._build_sidecar_transfers(
             CacheTransferPhase.LOAD_BACK, kv_xfer, comp_xfers

@@ -882,8 +882,13 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             )
         assert not cache_actions  # BACKUP_HOST emits no actions
 
+    def load_back_mamba_needs_slot(self, node_id: NodeId) -> bool:
+        """Whether load-back must allocate a device mamba slot: host-only state to restore."""
+        cd = self.node_by_id(node_id).component_data[ComponentType.MAMBA]
+        return cd.value is None and cd.host_value is not None
+
     def build_load_back_spec(
-        self, node_id: NodeId, req=None
+        self, node_id: NodeId, mamba_pool_idx: Optional[torch.Tensor] = None
     ) -> tuple[PoolTransfer, dict[ComponentType, list[PoolTransfer]]]:
         """Build the H->D load-back KV transfer plus per-component aux transfers."""
         node = self.node_by_id(node_id)
@@ -895,7 +900,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             if comp.component_type == BASE_COMPONENT_TYPE:
                 continue
             t = comp.build_hicache_transfers(
-                node, CacheTransferPhase.LOAD_BACK, req=req
+                node, CacheTransferPhase.LOAD_BACK, mamba_pool_idx=mamba_pool_idx
             )
             if t:
                 comp_xfers[comp.component_type] = t

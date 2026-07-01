@@ -357,7 +357,7 @@ class MambaComponent(TreeComponent):
         node: UnifiedTreeNode,
         phase: CacheTransferPhase,
         *,
-        req: Optional[Req] = None,
+        mamba_pool_idx: Optional[torch.Tensor] = None,
         token_ids: Optional[Sequence[int]] = None,
         prefetch_tokens: int = 0,
         last_hash: Optional[str] = None,
@@ -392,21 +392,15 @@ class MambaComponent(TreeComponent):
                     )
                 )
 
-            # Per-request mamba CoW (H→D copy into request's device slot)
+            # Per-request mamba CoW (H→D copy into the request's device slot,
+            # pre-allocated on caller side).
             cd = node.component_data[ct]
-            if req is not None and cd.host_value is not None:
-                if req.mamba_pool_idx is None:
-                    dst = self.cache.req_to_token_pool.mamba_allocator.alloc(1)
-                    if dst is None:
-                        self.cache.evict(EvictParams(num_tokens=0, mamba_num=1))
-                        dst = self.cache.req_to_token_pool.mamba_allocator.alloc(1)
-                        assert dst is not None, "Cannot alloc mamba for load_back"
-                    req.mamba_pool_idx = dst[0]
+            if mamba_pool_idx is not None and cd.host_value is not None:
                 transfers.append(
                     PoolTransfer(
                         name=PoolName.MAMBA,
                         host_indices=cd.host_value,
-                        device_indices=req.mamba_pool_idx.unsqueeze(0),
+                        device_indices=mamba_pool_idx.unsqueeze(0),
                     )
                 )
 

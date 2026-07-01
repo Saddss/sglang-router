@@ -3536,6 +3536,31 @@ class UnifiedRadixCacheSuite:
         self.assertEqual(len(result.device_indices), len(tokens) - len(leaf.key))
         self.assertEqual(result.host_hit_length, len(leaf.key))
 
+    def test_load_back_mamba_needs_slot_predicate(self):
+        """Needs a slot only when mamba is host-only (device evicted, host backed up)."""
+        if not self.cfg.has_mamba or self.cfg.has_swa or self.cfg.page_size != 1:
+            self.skipTest("requires page_size=1 Full+Mamba")
+        tree, allocator, req_to_token_pool = self._build_hicache_fixture()
+        chain = self._build_chain_pages(tree, allocator, req_to_token_pool, 3)
+        if not chain:
+            self.skipTest("chain too short")
+        node = chain[-1]
+        cd = node.component_data[ComponentType.MAMBA]
+        dev = torch.tensor([0], dtype=torch.int64)
+        host = torch.tensor([0], dtype=torch.int64)
+
+        # host-only: device evicted, host backup present -> restore needs a slot
+        cd.value, cd.host_value = None, host
+        self.assertTrue(tree.tree_core.load_back_mamba_needs_slot(node.id))
+        # device + host: device value present -> no restore, no slot (the D+H bug case)
+        cd.value, cd.host_value = dev, host
+        self.assertFalse(tree.tree_core.load_back_mamba_needs_slot(node.id))
+        # device-only / neither: nothing to restore
+        cd.value, cd.host_value = dev, None
+        self.assertFalse(tree.tree_core.load_back_mamba_needs_slot(node.id))
+        cd.value, cd.host_value = None, None
+        self.assertFalse(tree.tree_core.load_back_mamba_needs_slot(node.id))
+
     def test_hicache_swa_host_best_match_keeps_device_anchor(self):
         if not self.cfg.has_swa or self.cfg.has_mamba or self.cfg.page_size != 1:
             self.skipTest("requires page_size=1 Full+SWA")

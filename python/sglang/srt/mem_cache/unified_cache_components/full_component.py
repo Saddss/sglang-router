@@ -26,7 +26,6 @@ from sglang.srt.mem_cache.unified_cache_components.tree_component import (
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_cache.cache_action import CacheAction
-    from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.unified_radix_cache import (
         NodeId,
         UnifiedTreeNode,
@@ -278,7 +277,7 @@ class FullComponent(TreeComponent):
         node: UnifiedTreeNode,
         phase: CacheTransferPhase,
         *,
-        req: Optional[Req] = None,
+        mamba_pool_idx: Optional[torch.Tensor] = None,
         token_ids: Optional[Sequence[int]] = None,
         prefetch_tokens: int = 0,
         last_hash: Optional[str] = None,
