@@ -509,6 +509,55 @@ class MambaComponent(TreeComponent):
             if insert_result is not None:
                 insert_result.mamba_exist = False
 
+    def evict_device_start(self, request_cnt: int) -> None:
+        """Begin the device-eviction walk from this component's LRU cursor."""
+        self._evict_device_request_cnt = request_cnt
+        self._evict_device_cursor = self.cache.lru_lists[
+            self.component_type
+        ].get_lru_no_lock()
+
+    def evict_device_next_node(
+        self,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+    ) -> Optional[UnifiedTreeNode]:
+        """Return the next device-leaf node for the driver to evict, or None.
+        Internal nodes are tombstoned inline (no IO); the cursor is re-validated
+        (reset to LRU head) if the previous node's eviction removed it."""
+        ct = self.component_type
+        lru = self.cache.lru_lists[ct]
+        if self._evict_device_cursor is not None and not lru.in_list(
+            self._evict_device_cursor
+        ):
+            self._evict_device_cursor = lru.get_lru_no_lock()
+        while (
+            tracker[ct] < self._evict_device_request_cnt
+            and self._evict_device_cursor is not None
+            and lru.in_list(self._evict_device_cursor)
+        ):
+            x = self._evict_device_cursor
+            assert x.component_data[ct].value is not None
+            if x in self.cache.evictable_device_leaves:
+                self._evict_device_cursor = lru.get_prev_no_lock(x)
+                return x
+            x_next = lru.get_prev_no_lock(x)
+            self.cache.tree_core._evict_component_and_detach_lru(
+                x,
+                self,
+                target=EvictLayer.DEVICE,
+                tracker=tracker,
+                device_frees=device_frees,
+            )
+            self.cache.tree_core._cascade_evict(
+                x, self, tracker, device_frees=device_frees
+            )
+            self._evict_device_cursor = x_next
+        return None
+
+    def evict_device_end(self) -> None:
+        """Clear the device-eviction walk cursor state."""
+        self._evict_device_cursor = None
+
     def drive_host_eviction(
         self,
         num_tokens: int,

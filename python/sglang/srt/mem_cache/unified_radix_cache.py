@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import heapq
 import logging
 import threading
 import time
@@ -56,7 +55,6 @@ from sglang.srt.mem_cache.unified_cache_components import (
     BASE_COMPONENT_TYPE,
     CacheTransferPhase,
     ComponentType,
-    EvictLayer,
     TreeComponent,
 )
 from sglang.srt.observability.metrics_collector import (
@@ -381,62 +379,6 @@ class UnifiedRadixCache(BasePrefixCache):
         self._apply_cache_actions(result.cache_actions)
         return result
 
-    def _drive_full_eviction(
-        self,
-        request_cnt: int,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-    ) -> None:
-        heap = [
-            (self.eviction_strategy.get_priority(n), n)
-            for n in self.evictable_device_leaves
-        ]
-        heapq.heapify(heap)
-        ct = ComponentType.FULL
-        while tracker[ct] < request_cnt and heap:
-            _, x = heapq.heappop(heap)
-            if x not in self.evictable_device_leaves:
-                continue
-            self._evict_device_leaf(x, tracker, device_frees)
-            if x.parent is not None and x.parent in self.evictable_device_leaves:
-                heapq.heappush(
-                    heap,
-                    (self.eviction_strategy.get_priority(x.parent), x.parent),
-                )
-
-    def _drive_non_full_eviction(
-        self,
-        request_cnt: int,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-        ct: ComponentType,
-    ) -> None:
-        lru = self.lru_lists[ct]
-        x = lru.get_lru_no_lock()
-        while tracker[ct] < request_cnt and x is not None and lru.in_list(x):
-            assert x.component_data[ct].value is not None
-            if x in self.evictable_device_leaves:
-                # D-leaf: atomic eviction of all components
-                x_next = lru.get_prev_no_lock(x)
-                self._evict_device_leaf(x, tracker, device_frees)
-                if not lru.in_list(x_next):
-                    x_next = lru.get_lru_no_lock()
-                x = x_next
-            else:
-                # Internal: tombstone this component + cascade
-                x_next = lru.get_prev_no_lock(x)
-                self.tree_core._evict_component_and_detach_lru(
-                    x,
-                    self.tree_core.components[ct],
-                    target=EvictLayer.DEVICE,
-                    tracker=tracker,
-                    device_frees=device_frees,
-                )
-                self.tree_core._cascade_evict(
-                    x, self.tree_core.components[ct], tracker, device_frees=device_frees
-                )
-                x = x_next
-
     def evict(self, params: EvictParams) -> EvictResult:
         if self.disable:
             return EvictResult()
@@ -452,10 +394,17 @@ class UnifiedRadixCache(BasePrefixCache):
         for component in self.tree_core._components_tuple:
             ct = component.component_type
             request_cnt = request_by_type[ct]
-            if ct == ComponentType.FULL:
-                self._drive_full_eviction(request_cnt, tracker, device_frees)
-            else:
-                self._drive_non_full_eviction(request_cnt, tracker, device_frees, ct)
+            # Skip eviction walk if request is already met
+            if tracker[ct] >= request_cnt:
+                continue
+            component.evict_device_start(request_cnt)
+            try:
+                while (
+                    node := component.evict_device_next_node(tracker, device_frees)
+                ) is not None:
+                    self._evict_device_leaf(node, tracker, device_frees)
+            finally:
+                component.evict_device_end()
 
         self._drain_device_frees(device_frees)
 

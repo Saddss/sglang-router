@@ -159,6 +159,15 @@ class _FakeFullComponent(TreeComponent):
     def release_component_lock(self, node, params):
         return None
 
+    def evict_device_start(self, request_cnt) -> None:
+        pass
+
+    def evict_device_next_node(self, tracker, device_frees):
+        return None
+
+    def evict_device_end(self) -> None:
+        pass
+
 
 class TestUnifiedRadixComponentRegistryOverride(CustomTestCase):
     def test_component_registry_override_is_instance_local(self):

@@ -295,6 +295,26 @@ class TreeComponent(ABC):
         return 0
 
     @abstractmethod
+    def evict_device_start(self, request_cnt: int) -> None:
+        """Begin this component's device-eviction walk (build its cursor/heap)."""
+        ...
+
+    @abstractmethod
+    def evict_device_next_node(
+        self,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+    ) -> Optional[UnifiedTreeNode]:
+        """Return the next device-leaf node for the driver to evict, or None.
+        Internal nodes are tombstoned inline (no IO)."""
+        ...
+
+    @abstractmethod
+    def evict_device_end(self) -> None:
+        """Clear this component's device-eviction walk state."""
+        ...
+
+    @abstractmethod
     def acquire_component_lock(
         self,
         node: UnifiedTreeNode,

@@ -122,6 +122,44 @@ class FullComponent(TreeComponent):
     def eviction_priority(self, is_leaf: bool) -> int:
         return 0 if is_leaf else 2
 
+    def evict_device_start(self, request_cnt: int) -> None:
+        self._evict_device_request_cnt = request_cnt
+        self._evict_device_last_node = None
+        self._evict_device_heap = [
+            (self.cache.eviction_strategy.get_priority(n), n)
+            for n in self.cache.evictable_device_leaves
+        ]
+        heapq.heapify(self._evict_device_heap)
+
+    def evict_device_next_node(
+        self,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+    ) -> Optional[UnifiedTreeNode]:
+        ct = self.component_type
+        lv = self._evict_device_last_node
+        if (
+            lv is not None
+            and lv.parent is not None
+            and lv.parent in self.cache.evictable_device_leaves
+        ):
+            heapq.heappush(
+                self._evict_device_heap,
+                (self.cache.eviction_strategy.get_priority(lv.parent), lv.parent),
+            )
+        self._evict_device_last_node = None
+        while tracker[ct] < self._evict_device_request_cnt and self._evict_device_heap:
+            _, x = heapq.heappop(self._evict_device_heap)
+            if x not in self.cache.evictable_device_leaves:
+                continue
+            self._evict_device_last_node = x
+            return x
+        return None
+
+    def evict_device_end(self) -> None:
+        self._evict_device_heap = []
+        self._evict_device_last_node = None
+
     def drive_host_eviction(
         self,
         num_tokens: int,
