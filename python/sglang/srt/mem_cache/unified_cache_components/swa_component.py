@@ -81,12 +81,12 @@ class SWAComponent(TreeComponent):
                 # MATCH_END / INSERT_END instead.
                 return
             case LRURefreshPhase.MATCH_END | LRURefreshPhase.INSERT_END:
-                self.cache.lru_lists[
+                self.tree_core.lru_lists[
                     self.component_type
                 ].reset_node_and_window_ancestors_mru(
                     node,
                     root_node,
-                    self.sliding_window_size + self.cache.page_size,
+                    self.sliding_window_size + self.tree_core.page_size,
                     self.node_has_component_data,
                 )
             case _:
@@ -95,11 +95,11 @@ class SWAComponent(TreeComponent):
     def _restore_device_value(self, node: UnifiedTreeNode, value: torch.Tensor) -> None:
         ct = self.component_type
         node.component_data[ct].value = value
-        host_lru = self.cache.host_lru_lists[ct]
+        host_lru = self.tree_core.host_lru_lists[ct]
         if host_lru.in_list(node):
             host_lru.remove_node(node)
-        self.cache.lru_lists[ct].insert_mru(node)
-        self.cache.component_evictable_size_[ct] += len(value)
+        self.tree_core.lru_lists[ct].insert_mru(node)
+        self.tree_core.component_evictable_size_[ct] += len(value)
 
     def _restore_device_value_with_locked_full(
         self,
@@ -144,7 +144,7 @@ class SWAComponent(TreeComponent):
         n_swa = 0
         swa_host_hit = 0
         node = result.best_match_node
-        root = self.cache.root_node
+        root = self.tree_core.root_node
         while node is not root and n_swa < self.sliding_window_size:
             cd = node.component_data[ct]
             if cd.value is not None:
@@ -189,7 +189,7 @@ class SWAComponent(TreeComponent):
             node.component_data[self.component_type].lock_ref == 0
         ), f"tombstone {self.component_type} lock_ref should be 0, node {node.id}"
         assert (
-            swa_evicted_seqlen % self.cache.page_size == 0
+            swa_evicted_seqlen % self.tree_core.page_size == 0
         ), f"{self.component_type}: swa_evicted_seqlen must be page-aligned, {swa_evicted_seqlen=}"
 
         if swa_evicted_seqlen <= total_prefix_len:
@@ -208,7 +208,7 @@ class SWAComponent(TreeComponent):
             # Branch 2: value_slice[start_idx:] is within SWA window — partial recover
             start_idx = swa_evicted_seqlen - total_prefix_len
             if full_cd.lock_ref > 0:
-                _, action = self.cache.tree_core._split_node(node.key, node, start_idx)
+                _, action = self.tree_core._split_node(node.key, node, start_idx)
                 if action is not None:
                     cache_actions.append(action)
                 full_cd = node.component_data[BASE_COMPONENT_TYPE]
@@ -217,7 +217,7 @@ class SWAComponent(TreeComponent):
                 )
                 return start_idx
             self.cache.token_to_kv_pool_allocator.free(full_cd.value[start_idx:])
-            _, action = self.cache.tree_core._split_node(node.key, node, start_idx)
+            _, action = self.tree_core._split_node(node.key, node, start_idx)
             if action is not None:
                 cache_actions.append(action)
             node.component_data[BASE_COMPONENT_TYPE].value = value_slice[
@@ -256,7 +256,7 @@ class SWAComponent(TreeComponent):
         ), f"tombstone {ct} lock_ref should be 0 on unevict, node {node.id}"
         swa_evicted_seqlen = params.swa_evicted_seqlen
         assert (
-            swa_evicted_seqlen % self.cache.page_size == 0
+            swa_evicted_seqlen % self.tree_core.page_size == 0
         ), f"{ct}: swa_evicted_seqlen must be page-aligned, {swa_evicted_seqlen=}"
 
         full_value = node.component_data[BASE_COMPONENT_TYPE].value
@@ -264,7 +264,7 @@ class SWAComponent(TreeComponent):
             swa_value = self._translate_full_to_swa(full_value)
         elif swa_evicted_seqlen < total_prefix_len + prefix_len:
             start_idx = swa_evicted_seqlen - total_prefix_len
-            _, action = self.cache.tree_core._split_node(node.key, node, start_idx)
+            _, action = self.tree_core._split_node(node.key, node, start_idx)
             if action is not None:
                 cache_actions.append(action)
             full_value = node.component_data[BASE_COMPONENT_TYPE].value
@@ -291,20 +291,24 @@ class SWAComponent(TreeComponent):
                 node.component_data[BASE_COMPONENT_TYPE].value
             )
             node.component_data[self.component_type].value = swa_value
-            self.cache.lru_lists[self.component_type].insert_mru(node)
-            self.cache.component_evictable_size_[self.component_type] += len(swa_value)
+            self.tree_core.lru_lists[self.component_type].insert_mru(node)
+            self.tree_core.component_evictable_size_[self.component_type] += len(
+                swa_value
+            )
         elif split_pos < len(node.key):
             # Node straddles the SWA eviction boundary
             # Split into parent (tombstone, no SWA) and child (with SWA)
             # After _split_node, `node` becomes the child
-            _, action = self.cache.tree_core._split_node(node.key, node, split_pos)
+            _, action = self.tree_core._split_node(node.key, node, split_pos)
             assert action is None, "new leaf cannot be write-through-pending"
             swa_value = self._translate_full_to_swa(
                 node.component_data[BASE_COMPONENT_TYPE].value
             )
             node.component_data[self.component_type].value = swa_value
-            self.cache.lru_lists[self.component_type].insert_mru(node)
-            self.cache.component_evictable_size_[self.component_type] += len(swa_value)
+            self.tree_core.lru_lists[self.component_type].insert_mru(node)
+            self.tree_core.component_evictable_size_[self.component_type] += len(
+                swa_value
+            )
         else:
             # Entire leaf is outside the SWA window — left as a tombstone.
             return
@@ -317,10 +321,10 @@ class SWAComponent(TreeComponent):
         """
         ct = self.component_type
         cd = leaf.component_data[ct]
-        if leaf is self.cache.root_node or cd.value is None or cd.lock_ref > 0:
+        if leaf is self.tree_core.root_node or cd.value is None or cd.lock_ref > 0:
             return
 
-        page_size = self.cache.page_size
+        page_size = self.tree_core.page_size
         # Smallest page-aligned size that still covers the sliding window.
         tail_size = (self.sliding_window_size + page_size - 1) // page_size * page_size
         leaf_len = len(leaf.key)
@@ -330,7 +334,7 @@ class SWAComponent(TreeComponent):
         if page_size > 1 and (split_at % page_size != 0 or leaf_len % page_size != 0):
             return
 
-        _, action = self.cache.tree_core._split_node(leaf.key, leaf, split_at)
+        _, action = self.tree_core._split_node(leaf.key, leaf, split_at)
         assert action is None, "fresh SWA leaf cannot be write-through-pending"
 
     def redistribute_on_node_split(
@@ -361,7 +365,7 @@ class SWAComponent(TreeComponent):
             child.component_data[self.component_type].host_value = child_swa_host_value[
                 split_len:
             ].clone()
-            host_lru = self.cache.host_lru_lists[self.component_type]
+            host_lru = self.tree_core.host_lru_lists[self.component_type]
             if new_parent.component_data[self.component_type].value is None:
                 host_lru.insert_mru(new_parent)
             if child.component_data[
@@ -395,11 +399,11 @@ class SWAComponent(TreeComponent):
                 node.component_data[BASE_COMPONENT_TYPE].value
             )
             freed = len(cd.value)
-            self.cache.component_evictable_size_[ct] -= freed
+            self.tree_core.component_evictable_size_[ct] -= freed
             cd.value = None
 
         # Host layer
-        host_lru = self.cache.host_lru_lists[ct]
+        host_lru = self.tree_core.host_lru_lists[ct]
         if EvictLayer.HOST in target and cd.host_value is not None:
             host_freed = len(cd.host_value)
             if self._swa_kv_pool_host is not None:
@@ -425,7 +429,7 @@ class SWAComponent(TreeComponent):
     def evict_device_start(self, request_cnt: int) -> None:
         """Begin the device-eviction walk from this component's LRU cursor."""
         self._evict_device_request_cnt = request_cnt
-        self._evict_device_cursor = self.cache.lru_lists[
+        self._evict_device_cursor = self.tree_core.lru_lists[
             self.component_type
         ].get_lru_no_lock()
 
@@ -438,7 +442,7 @@ class SWAComponent(TreeComponent):
         Internal nodes are tombstoned inline (no IO); the cursor is re-validated
         (reset to LRU head) if the previous node's eviction removed it."""
         ct = self.component_type
-        lru = self.cache.lru_lists[ct]
+        lru = self.tree_core.lru_lists[ct]
         if self._evict_device_cursor is not None and not lru.in_list(
             self._evict_device_cursor
         ):
@@ -450,20 +454,18 @@ class SWAComponent(TreeComponent):
         ):
             x = self._evict_device_cursor
             assert x.component_data[ct].value is not None
-            if x in self.cache.evictable_device_leaves:
+            if x in self.tree_core.evictable_device_leaves:
                 self._evict_device_cursor = lru.get_prev_no_lock(x)
                 return x
             x_next = lru.get_prev_no_lock(x)
-            self.cache.tree_core._evict_component_and_detach_lru(
+            self.tree_core._evict_component_and_detach_lru(
                 x,
                 self,
                 target=EvictLayer.DEVICE,
                 tracker=tracker,
                 device_frees=device_frees,
             )
-            self.cache.tree_core._cascade_evict(
-                x, self, tracker, device_frees=device_frees
-            )
+            self.tree_core._cascade_evict(x, self, tracker, device_frees=device_frees)
             self._evict_device_cursor = x_next
         return None
 
@@ -478,12 +480,16 @@ class SWAComponent(TreeComponent):
         lock_host: bool = False,
     ) -> IncLockRefResult:
         ct = self.component_type
-        root = self.cache.root_node
+        root = self.tree_core.root_node
         sliding_window_size = self.sliding_window_size
         swa_lock_size = 0
         swa_uuid = None
         uuid_key = "host_uuid" if lock_host else "uuid"
-        lru = self.cache.host_lru_lists[ct] if lock_host else self.cache.lru_lists[ct]
+        lru = (
+            self.tree_core.host_lru_lists[ct]
+            if lock_host
+            else self.tree_core.lru_lists[ct]
+        )
 
         # Tombstoned nodes (cd.value is None) have no SWA chunk to protect
         # skip them and keep walking up. This path is hit when HiCache
@@ -504,8 +510,8 @@ class SWAComponent(TreeComponent):
                         lru.remove_node(cur)
                 else:
                     key_len = len(cur.key)
-                    self.cache.component_evictable_size_[ct] -= key_len
-                    self.cache.component_protected_size_[ct] += key_len
+                    self.tree_core.component_evictable_size_[ct] -= key_len
+                    self.tree_core.component_protected_size_[ct] += key_len
             if lock_host:
                 comp.host_lock_ref = ref + 1
             else:
@@ -530,7 +536,7 @@ class SWAComponent(TreeComponent):
         lock_host: bool = False,
     ) -> None:
         ct = self.component_type
-        root = self.cache.root_node
+        root = self.tree_core.root_node
         swa_uuid_for_lock = (
             (params.swa_uuid_for_host_lock if lock_host else params.swa_uuid_for_lock)
             if params
@@ -554,13 +560,13 @@ class SWAComponent(TreeComponent):
             if ref == 1:
                 if lock_host:
                     if comp.value is None and comp.host_value is not None:
-                        host_lru = self.cache.host_lru_lists[ct]
+                        host_lru = self.tree_core.host_lru_lists[ct]
                         if not host_lru.in_list(cur):
                             host_lru.insert_mru(cur)
                 else:
                     key_len = len(comp.value)
-                    self.cache.component_evictable_size_[ct] += key_len
-                    self.cache.component_protected_size_[ct] -= key_len
+                    self.tree_core.component_evictable_size_[ct] += key_len
+                    self.tree_core.component_protected_size_[ct] -= key_len
             if lock_host:
                 comp.host_lock_ref = ref - 1
             else:
@@ -586,7 +592,7 @@ class SWAComponent(TreeComponent):
         invoked at most once per (node, swa_uuid_for_lock) pair.
         """
         ct = self.component_type
-        root = self.cache.root_node
+        root = self.tree_core.root_node
 
         cur = node
         while cur is not root:
@@ -602,10 +608,10 @@ class SWAComponent(TreeComponent):
             cd.lock_ref -= 1
             if cd.lock_ref == 0:
                 key_len = len(cur.key)
-                self.cache.component_protected_size_[ct] -= key_len
-                self.cache.component_evictable_size_[ct] += key_len
-                if self.cache.tree_core._is_device_leaf(cur):
-                    self.cache.tree_core._evict_component_and_detach_lru(
+                self.tree_core.component_protected_size_[ct] -= key_len
+                self.tree_core.component_evictable_size_[ct] += key_len
+                if self.tree_core._is_device_leaf(cur):
+                    self.tree_core._evict_component_and_detach_lru(
                         cur, self, target=EvictLayer.DEVICE, device_frees=device_frees
                     )
 
@@ -632,7 +638,7 @@ class SWAComponent(TreeComponent):
                 req,
                 pre_len,
                 sliding_window_size=self.sliding_window_size,
-                page_size=self.cache.page_size,
+                page_size=self.tree_core.page_size,
                 req_to_token_pool=self.cache.req_to_token_pool,
                 token_to_kv_pool_allocator=self.cache.token_to_kv_pool_allocator,
             )
@@ -672,7 +678,9 @@ class SWAComponent(TreeComponent):
             backed_up: list[torch.Tensor] = []
             nodes: list = []
             cur = node
-            while cur is not self.cache.root_node and n_swa < self.sliding_window_size:
+            while (
+                cur is not self.tree_core.root_node and n_swa < self.sliding_window_size
+            ):
                 cd = cur.component_data[ct]
                 assert cd.host_value is not None or cd.value is not None
                 if cd.value is not None:
@@ -704,13 +712,13 @@ class SWAComponent(TreeComponent):
             cd = node.component_data[ct]
             if cd.host_value is None or not node.hash_value:
                 return None
-            num_pages = len(cd.host_value) // self.cache.page_size
+            num_pages = len(cd.host_value) // self.tree_core.page_size
             if num_pages == 0:
                 return None
             return [
                 PoolTransfer(
                     name=PoolName.SWA,
-                    host_indices=cd.host_value[-num_pages * self.cache.page_size :],
+                    host_indices=cd.host_value[-num_pages * self.tree_core.page_size :],
                     keys=node.hash_value[-num_pages:],
                     hit_policy=PoolHitPolicy.TRAILING_PAGES,
                 )
@@ -719,11 +727,11 @@ class SWAComponent(TreeComponent):
         if phase == CacheTransferPhase.PREFETCH:
             # Require a full sliding window.
             sw_pages = (
-                self.sliding_window_size + self.cache.page_size - 1
-            ) // self.cache.page_size
-            if sw_pages == 0 or prefetch_tokens // self.cache.page_size < sw_pages:
+                self.sliding_window_size + self.tree_core.page_size - 1
+            ) // self.tree_core.page_size
+            if sw_pages == 0 or prefetch_tokens // self.tree_core.page_size < sw_pages:
                 return None
-            num_tokens = sw_pages * self.cache.page_size
+            num_tokens = sw_pages * self.tree_core.page_size
             host_indices = self._swa_kv_pool_host.alloc(num_tokens)
             if host_indices is None:
                 self.cache.evict_host(num_tokens, ComponentType.SWA)
@@ -801,12 +809,12 @@ class SWAComponent(TreeComponent):
         ct = self.component_type
         cd = node.component_data[ct]
         cd.host_value = host_indices.clone()
-        host_lru = self.cache.host_lru_lists[ct]
+        host_lru = self.tree_core.host_lru_lists[ct]
         if cd.value is None and not host_lru.in_list(node):
             host_lru.insert_mru(node)
-        self.cache.tree_core._update_evictable_leaf_sets(node)
+        self.tree_core._update_evictable_leaf_sets(node)
         if node.parent:
-            self.cache.tree_core._update_evictable_leaf_sets(node.parent)
+            self.tree_core._update_evictable_leaf_sets(node.parent)
 
     def _commit_prefetch(
         self,
@@ -827,7 +835,7 @@ class SWAComponent(TreeComponent):
         if not transfers:
             return
         ct = self.component_type
-        page_size = self.cache.page_size
+        page_size = self.tree_core.page_size
         host_indices = transfers[0].host_indices
         window_require_pages = (
             host_indices.numel() // page_size if host_indices is not None else 0
@@ -838,7 +846,7 @@ class SWAComponent(TreeComponent):
             else 0
         )
         target = (
-            self.cache.tree_core.node_by_id(insert_result.inserted_host_node)
+            self.tree_core.node_by_id(insert_result.inserted_host_node)
             if insert_result is not None
             and insert_result.inserted_host_node is not None
             else None
@@ -868,7 +876,7 @@ class SWAComponent(TreeComponent):
             if cd.host_value is None and fill_len > 0:
                 # Tombstone: split off the in-buffer tail if needed, then fill.
                 if fill_start > node_start:
-                    _, action = self.cache.tree_core._split_node(
+                    _, action = self.tree_core._split_node(
                         cur.key, cur, fill_start - node_start
                     )
                     if action is not None:
@@ -895,23 +903,23 @@ class SWAComponent(TreeComponent):
         Internal nodes: private tombstone (free SWA host only).
         Host leaves: atomic eviction via _evict_host_leaf."""
         ct = self.component_type
-        host_lru = self.cache.host_lru_lists[ct]
+        host_lru = self.tree_core.host_lru_lists[ct]
         x = host_lru.get_lru_no_host_lock()
         while tracker[ct] < num_tokens and x is not None and host_lru.in_list(x):
             x_next = host_lru.get_prev_no_host_lock(x)
             cd = x.component_data[ct]
-            if x in self.cache.evictable_host_leaves:
-                self.cache.tree_core._evict_host_leaf(x, tracker, device_frees)
+            if x in self.tree_core.evictable_host_leaves:
+                self.tree_core._evict_host_leaf(x, tracker, device_frees)
             else:
                 assert cd.host_value is not None
-                self.cache.tree_core._evict_component_and_detach_lru(
+                self.tree_core._evict_component_and_detach_lru(
                     x,
                     self,
                     target=EvictLayer.HOST,
                     tracker=tracker,
                     device_frees=device_frees,
                 )
-                self.cache.tree_core._cascade_evict(
+                self.tree_core._cascade_evict(
                     x, self, tracker, device_frees=device_frees, target=EvictLayer.HOST
                 )
             x = x_next

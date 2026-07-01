@@ -1399,7 +1399,7 @@ class UnifiedRadixCacheSuite:
             mamba_cd.lock_ref, 0, "dec_swa_lock_only drops the lower-tier Mamba lock"
         )
         self.assertGreaterEqual(full_cd.lock_ref, 1)
-        self.assertTrue(tree.lru_lists[ComponentType.SWA].in_list(node_a))
+        self.assertTrue(tree.tree_core.lru_lists[ComponentType.SWA].in_list(node_a))
 
         # Evict the child branch (Full/device eviction only) → A becomes a
         # Full-locked leaf with its now-unlocked SWA still in the SWA LRU. We do
@@ -1409,7 +1409,7 @@ class UnifiedRadixCacheSuite:
         self.assertEqual(len(node_a.children), 0, "A should now be a leaf")
         self.assertGreaterEqual(full_cd.lock_ref, 1, "Full must stay locked")
         self.assertTrue(
-            tree.lru_lists[ComponentType.SWA].in_list(node_a),
+            tree.tree_core.lru_lists[ComponentType.SWA].in_list(node_a),
             "A's unlocked SWA stays in the LRU (not tombstoned at transition)",
         )
 
@@ -1622,7 +1622,7 @@ class UnifiedRadixCacheSuite:
             "A is a HiCache device-leaf (no child with Full on device)",
         )
         self.assertGreater(len(node_a.children), 0, "A still has tree-children")
-        self.assertIn(node_a, tree.evictable_device_leaves)
+        self.assertIn(node_a, tree.tree_core.evictable_device_leaves)
         tree.sanity_check()
 
         lock_result = tree.inc_lock_ref(node_a.id)
@@ -1642,7 +1642,7 @@ class UnifiedRadixCacheSuite:
             "SWA slot stays under contract (lazy reclaim by drive_eviction)",
         )
         self.assertTrue(
-            tree.lru_lists[ComponentType.SWA].in_list(node_a),
+            tree.tree_core.lru_lists[ComponentType.SWA].in_list(node_a),
             "SWA stays in LRU for drive_eviction to pick later",
         )
 
@@ -1740,7 +1740,7 @@ class UnifiedRadixCacheSuite:
                 tree.sanity_check()
 
     def _swa_lru_order(self, tree):
-        lru = tree.lru_lists[ComponentType.SWA]
+        lru = tree.tree_core.lru_lists[ComponentType.SWA]
         pt = lru._pt
         nodes: list = []
         cur = lru.head.lru_next[pt]
@@ -2141,10 +2141,10 @@ class UnifiedRadixCacheSuite:
         self.assertGreater(aux_cd.lock_ref, 0)
 
         aux_len = len(aux_cd.value)
-        tree.component_protected_size_[aux] -= aux_len
-        tree.component_evictable_size_[aux] += aux_len
+        tree.tree_core.component_protected_size_[aux] -= aux_len
+        tree.tree_core.component_evictable_size_[aux] += aux_len
         aux_cd.lock_ref = 0
-        self.assertNotIn(node, tree.evictable_device_leaves)
+        self.assertNotIn(node, tree.tree_core.evictable_device_leaves)
 
         evict_params = EvictParams(num_tokens=0)
         if aux == ComponentType.SWA:
@@ -2160,7 +2160,7 @@ class UnifiedRadixCacheSuite:
             self.assertEqual(result.mamba_num_evicted, aux_len)
         self.assertIsNotNone(full_cd.value)
         self.assertIsNone(aux_cd.value)
-        self.assertFalse(tree.lru_lists[aux].in_list(node))
+        self.assertFalse(tree.tree_core.lru_lists[aux].in_list(node))
 
         tree.dec_lock_ref(
             node.id,
@@ -2213,7 +2213,7 @@ class UnifiedRadixCacheSuite:
         # After unlock, base should be in evictable_device_leaves
         self.assertIn(
             tree.resolve_node_handle(m_base.last_device_node),
-            tree.evictable_device_leaves,
+            tree.tree_core.evictable_device_leaves,
         )
         tree.sanity_check()
 
@@ -3048,8 +3048,8 @@ class UnifiedRadixCacheSuite:
         self.assertIsNotNone(node.component_data[ComponentType.FULL].host_value)
 
         # Should be in host_leaves, not device_leaves
-        self.assertNotIn(node, tree.evictable_device_leaves)
-        self.assertIn(node, tree.evictable_host_leaves)
+        self.assertNotIn(node, tree.tree_core.evictable_device_leaves)
+        self.assertIn(node, tree.tree_core.evictable_host_leaves)
         tree.sanity_check()
 
     def test_hicache_match_through_evicted_node(self):
@@ -3153,7 +3153,10 @@ class UnifiedRadixCacheSuite:
         tree.evict(EvictParams(num_tokens=len(seqs[0])))
 
         # Check mutual exclusion
-        overlap = tree.evictable_device_leaves & tree.evictable_host_leaves
+        overlap = (
+            tree.tree_core.evictable_device_leaves
+            & tree.tree_core.evictable_host_leaves
+        )
         self.assertEqual(len(overlap), 0)
         tree.sanity_check()
 
@@ -3172,13 +3175,13 @@ class UnifiedRadixCacheSuite:
         tree.evict(EvictParams(num_tokens=len(seq)))
 
         self.assertTrue(node.evicted)
-        self.assertIn(node, tree.evictable_host_leaves)
+        self.assertIn(node, tree.tree_core.evictable_host_leaves)
 
         # Now evict host
         tree.evict_host(len(seq))
 
         # Node should be removed from tree
-        self.assertNotIn(node, tree.evictable_host_leaves)
+        self.assertNotIn(node, tree.tree_core.evictable_host_leaves)
         self.assertEqual(len(tree.root_node.children), 0)
         tree.sanity_check()
 
@@ -3294,7 +3297,7 @@ class UnifiedRadixCacheSuite:
         tree.evict(EvictParams(num_tokens=len(seq)))
         self.assertTrue(split_leaf.evicted)
         self.assertTrue(split_leaf.backuped)
-        self.assertIn(split_leaf, tree.evictable_host_leaves)
+        self.assertIn(split_leaf, tree.tree_core.evictable_host_leaves)
         tree.sanity_check()
 
     def test_swa_deep_tree_backup_evict_loadback_stress(self):
@@ -3384,16 +3387,16 @@ class UnifiedRadixCacheSuite:
         node = tree.resolve_node_handle(m.last_device_node)
 
         for aux in aux_types:
-            self.assertTrue(tree.lru_lists[aux].in_list(node))
-            self.assertFalse(tree.host_lru_lists[aux].in_list(node))
+            self.assertTrue(tree.tree_core.lru_lists[aux].in_list(node))
+            self.assertFalse(tree.tree_core.host_lru_lists[aux].in_list(node))
 
         self._simulate_backup(tree, node)
         tree.evict(EvictParams(num_tokens=len(seq)))
 
         for aux in aux_types:
-            self.assertFalse(tree.lru_lists[aux].in_list(node))
+            self.assertFalse(tree.tree_core.lru_lists[aux].in_list(node))
             if node.component_data[aux].host_value is not None:
-                self.assertTrue(tree.host_lru_lists[aux].in_list(node))
+                self.assertTrue(tree.tree_core.host_lru_lists[aux].in_list(node))
         tree.sanity_check()
 
     def _build_chain_pages(self, tree, allocator, req_to_token_pool, num_pages):
@@ -3443,12 +3446,12 @@ class UnifiedRadixCacheSuite:
             cd.host_value = cd.value.clone()
         old_value = cd.value
         cd.value = None
-        if component_type in tree.lru_lists and tree.lru_lists[component_type].in_list(
-            node
-        ):
-            tree.lru_lists[component_type].remove_node(node)
-        tree.host_lru_lists[component_type].insert_mru(node)
-        tree.component_evictable_size_[component_type] -= len(old_value)
+        if component_type in tree.tree_core.lru_lists and tree.tree_core.lru_lists[
+            component_type
+        ].in_list(node):
+            tree.tree_core.lru_lists[component_type].remove_node(node)
+        tree.tree_core.host_lru_lists[component_type].insert_mru(node)
+        tree.tree_core.component_evictable_size_[component_type] -= len(old_value)
 
     def test_match_prefix_best_and_device_node_without_hicache(self):
         tree, allocator, req_to_token_pool = build_fixture(self.cfg)
@@ -3756,23 +3759,23 @@ class UnifiedRadixCacheSuite:
         cd_swa = node.component_data[ComponentType.SWA]
         self.assertIsNotNone(cd_full.host_value)
         self.assertIsNotNone(cd_swa.host_value)
-        self.assertIn(node, tree.evictable_host_leaves)
-        self.assertTrue(tree.host_lru_lists[ComponentType.SWA].in_list(node))
+        self.assertIn(node, tree.tree_core.evictable_host_leaves)
+        self.assertTrue(tree.tree_core.host_lru_lists[ComponentType.SWA].in_list(node))
 
         # Drop FULL host bookkeeping. SWA side must stay intact.
-        tree.evictable_host_leaves.discard(node)
+        tree.tree_core.evictable_host_leaves.discard(node)
         cd_full.host_value = None
         self.assertIsNotNone(cd_swa.host_value)
-        self.assertTrue(tree.host_lru_lists[ComponentType.SWA].in_list(node))
-        self.assertNotIn(node, tree.evictable_host_leaves)
+        self.assertTrue(tree.tree_core.host_lru_lists[ComponentType.SWA].in_list(node))
+        self.assertNotIn(node, tree.tree_core.evictable_host_leaves)
 
         # Drop SWA host bookkeeping. FULL side (already cleared) stays cleared.
-        tree.host_lru_lists[ComponentType.SWA].remove_node(node)
+        tree.tree_core.host_lru_lists[ComponentType.SWA].remove_node(node)
         cd_swa.host_value = None
         self.assertIsNone(cd_full.host_value)
         self.assertIsNone(cd_swa.host_value)
-        self.assertFalse(tree.host_lru_lists[ComponentType.SWA].in_list(node))
-        self.assertNotIn(node, tree.evictable_host_leaves)
+        self.assertFalse(tree.tree_core.host_lru_lists[ComponentType.SWA].in_list(node))
+        self.assertNotIn(node, tree.tree_core.evictable_host_leaves)
 
     def _swa_finalize_setup(self):
         """Build a SWA chain long enough to fill at least the window
@@ -3862,8 +3865,8 @@ class UnifiedRadixCacheSuite:
             n.component_data[ComponentType.SWA].value = None
             # SWA LRU bookkeeping must reflect tombstone state for the
             # _restore_device_value path to exercise the host->device move.
-            tree.lru_lists[ComponentType.SWA].remove_node(n)
-            tree.host_lru_lists[ComponentType.SWA].insert_mru(n)
+            tree.tree_core.lru_lists[ComponentType.SWA].remove_node(n)
+            tree.tree_core.host_lru_lists[ComponentType.SWA].insert_mru(n)
 
         # Build the LOAD_BACK transfer the same way load_back() would.
         swa_comp = tree.components[ComponentType.SWA]
@@ -3883,7 +3886,7 @@ class UnifiedRadixCacheSuite:
         xfer.device_indices = new_swa
 
         # Snapshot pre-commit state for invariants checks.
-        pre_evictable = tree.component_evictable_size_[ComponentType.SWA]
+        pre_evictable = tree.tree_core.component_evictable_size_[ComponentType.SWA]
 
         swa_comp.commit_hicache_transfer(
             chain[-1], CacheTransferPhase.LOAD_BACK, transfers=transfers
@@ -3900,8 +3903,10 @@ class UnifiedRadixCacheSuite:
                 new_swa[offset : offset + chunk_len].tolist(),
             )
             offset += chunk_len
-            self.assertTrue(tree.lru_lists[ComponentType.SWA].in_list(n))
-            self.assertFalse(tree.host_lru_lists[ComponentType.SWA].in_list(n))
+            self.assertTrue(tree.tree_core.lru_lists[ComponentType.SWA].in_list(n))
+            self.assertFalse(
+                tree.tree_core.host_lru_lists[ComponentType.SWA].in_list(n)
+            )
         self.assertEqual(offset, n_swa)
 
         # (2) full_to_swa_index_mapping rebuilt for every loaded chunk.
@@ -3913,7 +3918,7 @@ class UnifiedRadixCacheSuite:
 
         # Evictable size moved up by the restored token count.
         self.assertEqual(
-            tree.component_evictable_size_[ComponentType.SWA] - pre_evictable,
+            tree.tree_core.component_evictable_size_[ComponentType.SWA] - pre_evictable,
             n_swa,
         )
 
@@ -4026,9 +4031,9 @@ class UnifiedRadixCacheSuite:
         self.assertIsNotNone(old_swa)
 
         cd.value = None
-        tree.lru_lists[ComponentType.SWA].remove_node(tombstone)
-        tree.host_lru_lists[ComponentType.SWA].insert_mru(tombstone)
-        tree.component_evictable_size_[ComponentType.SWA] -= len(old_swa)
+        tree.tree_core.lru_lists[ComponentType.SWA].remove_node(tombstone)
+        tree.tree_core.host_lru_lists[ComponentType.SWA].insert_mru(tombstone)
+        tree.tree_core.component_evictable_size_[ComponentType.SWA] -= len(old_swa)
 
         temp_lock = tree.inc_lock_ref(leaf.id)
         self.assertEqual(cd.lock_ref, 0)
@@ -4216,9 +4221,9 @@ class UnifiedRadixCacheSuite:
         self._simulate_backup(tree, node)
 
         cd.value = None
-        tree.lru_lists[ComponentType.MAMBA].remove_node(node)
-        tree.host_lru_lists[ComponentType.MAMBA].insert_mru(node)
-        tree.component_evictable_size_[ComponentType.MAMBA] -= len(old_mamba)
+        tree.tree_core.lru_lists[ComponentType.MAMBA].remove_node(node)
+        tree.tree_core.host_lru_lists[ComponentType.MAMBA].insert_mru(node)
+        tree.tree_core.component_evictable_size_[ComponentType.MAMBA] -= len(old_mamba)
 
         temp_lock = tree.inc_lock_ref(node.id)
         self.assertEqual(cd.lock_ref, 0)
@@ -4271,7 +4276,10 @@ class UnifiedRadixCacheSuite:
         tree.sanity_check()
 
         # Verify D-leaf / H-leaf mutual exclusion
-        overlap = tree.evictable_device_leaves & tree.evictable_host_leaves
+        overlap = (
+            tree.tree_core.evictable_device_leaves
+            & tree.tree_core.evictable_host_leaves
+        )
         self.assertEqual(len(overlap), 0)
 
     def test_hicache_write_back_leaf_backup(self):

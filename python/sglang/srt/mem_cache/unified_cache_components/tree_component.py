@@ -106,6 +106,7 @@ def next_component_uuid() -> int:
 class TreeComponent(ABC):
     def __init__(self, cache: UnifiedRadixCache, params: CacheInitParams):
         self.cache = cache
+        self.tree_core = cache.tree_core
 
     # Subclasses MUST set this as a class attribute (not @property)
     component_type: ComponentType
@@ -133,9 +134,9 @@ class TreeComponent(ABC):
             case LRURefreshPhase.WALKDOWN:
                 if node.component_data[ct].value is None:
                     return
-                self.cache.lru_lists[ct].reset_node_mru(node)
+                self.tree_core.lru_lists[ct].reset_node_mru(node)
             case LRURefreshPhase.MATCH_END:
-                self.cache.lru_lists[ct].reset_node_and_parents_mru(
+                self.tree_core.lru_lists[ct].reset_node_and_parents_mru(
                     node, root_node, self.node_has_component_data
                 )
             case LRURefreshPhase.INSERT_END:

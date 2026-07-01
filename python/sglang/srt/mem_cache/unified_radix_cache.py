@@ -1780,7 +1780,7 @@ class UnifiedRadixCache(BasePrefixCache):
             full_available_size = self.token_to_kv_pool_allocator.full_available_size()
         else:
             full_available_size = self.token_to_kv_pool_allocator.available_size()
-        full_evictable = self.component_evictable_size_[BASE_COMPONENT_TYPE]
+        full_evictable = self.tree_core.component_evictable_size_[BASE_COMPONENT_TYPE]
         lines = [
             f"Available full tokens: {full_available_size + full_evictable} "
             f"(full_available_size={full_available_size} + full_evictable_size_={full_evictable})"
@@ -1796,8 +1796,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 continue
 
             lines.append(
-                f"Available {ct}: {available_size + self.component_evictable_size_[ct]} "
-                f"(available_size={available_size} + component_evictable_size_={self.component_evictable_size_[ct]})"
+                f"Available {ct}: {available_size + self.tree_core.component_evictable_size_[ct]} "
+                f"(available_size={available_size} + component_evictable_size_={self.tree_core.component_evictable_size_[ct]})"
             )
         return "\n".join(lines) + "\n"
 
@@ -1908,37 +1908,40 @@ class UnifiedRadixCache(BasePrefixCache):
         # ── PART 3: Tracking structures ──
 
         # Device leaf set must match the expected leaves.
-        if self.evictable_device_leaves != expected_dev_leaves:
-            extra = self.evictable_device_leaves - expected_dev_leaves
-            missing = expected_dev_leaves - self.evictable_device_leaves
+        if self.tree_core.evictable_device_leaves != expected_dev_leaves:
+            extra = self.tree_core.evictable_device_leaves - expected_dev_leaves
+            missing = expected_dev_leaves - self.tree_core.evictable_device_leaves
             if extra:
                 E(f"D-leaf extra: {[n.id for n in list(extra)[:5]]}")
             if missing:
                 E(f"D-leaf missing: {[n.id for n in list(missing)[:5]]}")
 
         # Host leaf set must match the expected leaves.
-        if self.evictable_host_leaves != expected_hst_leaves:
-            extra = self.evictable_host_leaves - expected_hst_leaves
-            missing = expected_hst_leaves - self.evictable_host_leaves
+        if self.tree_core.evictable_host_leaves != expected_hst_leaves:
+            extra = self.tree_core.evictable_host_leaves - expected_hst_leaves
+            missing = expected_hst_leaves - self.tree_core.evictable_host_leaves
             if extra:
                 E(f"H-leaf extra: {[n.id for n in list(extra)[:5]]}")
             if missing:
                 E(f"H-leaf missing: {[n.id for n in list(missing)[:5]]}")
 
         # D-leaf ∩ H-leaf = ∅
-        overlap = self.evictable_device_leaves & self.evictable_host_leaves
+        overlap = (
+            self.tree_core.evictable_device_leaves
+            & self.tree_core.evictable_host_leaves
+        )
         if overlap:
             E(
                 f"[Leaf] {len(overlap)} in both sets: {[n.id for n in list(overlap)[:5]]}"
             )
 
         # Stale nodes: leaf sets must only contain tree-reachable nodes
-        stale = self.evictable_device_leaves - all_node_set
+        stale = self.tree_core.evictable_device_leaves - all_node_set
         if stale:
             E(
                 f"{len(stale)} stale nodes in device_leaves: {[n.id for n in list(stale)[:5]]}"
             )
-        stale = self.evictable_host_leaves - all_node_set
+        stale = self.tree_core.evictable_host_leaves - all_node_set
         if stale:
             E(
                 f"{len(stale)} stale nodes in host_leaves: {[n.id for n in list(stale)[:5]]}"
@@ -1946,13 +1949,15 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Per-component LRU tracking
         for ct in self.tree_components:
-            lru = self.lru_lists[ct]
+            lru = self.tree_core.lru_lists[ct]
             if ct == FCT:
                 # Full uses leaf sets, not LRU
                 if len(lru.cache) > 0:
                     E(f"Full device LRU not empty: {len(lru.cache)}")
-                if len(self.host_lru_lists[ct].cache) > 0:
-                    E(f"Full host LRU not empty: {len(self.host_lru_lists[ct].cache)}")
+                if len(self.tree_core.host_lru_lists[ct].cache) > 0:
+                    E(
+                        f"Full host LRU not empty: {len(self.tree_core.host_lru_lists[ct].cache)}"
+                    )
             else:
                 # Aux device values must match the device LRU.
                 tree_ids = {
@@ -1968,7 +1973,7 @@ class UnifiedRadixCache(BasePrefixCache):
                         f"+tree={tree_ids - lru_ids}, +lru={lru_ids - tree_ids}"
                     )
                 # Aux host-only states must match the host LRU.
-                host_lru = self.host_lru_lists[ct]
+                host_lru = self.tree_core.host_lru_lists[ct]
                 s3_ids = {
                     n.id
                     for n in all_nodes
@@ -2004,14 +2009,14 @@ class UnifiedRadixCache(BasePrefixCache):
                         protected += toks
                     else:
                         evictable += toks
-            if self.component_evictable_size_[ct] != evictable:
+            if self.tree_core.component_evictable_size_[ct] != evictable:
                 E(
-                    f"[Size] {ct} evictable={self.component_evictable_size_[ct]} "
+                    f"[Size] {ct} evictable={self.tree_core.component_evictable_size_[ct]} "
                     f"!= recomputed={evictable}"
                 )
-            if self.component_protected_size_[ct] != protected:
+            if self.tree_core.component_protected_size_[ct] != protected:
                 E(
-                    f"[Size] {ct} protected={self.component_protected_size_[ct]} "
+                    f"[Size] {ct} protected={self.tree_core.component_protected_size_[ct]} "
                     f"!= recomputed={protected}"
                 )
 
@@ -2135,10 +2140,6 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core.is_write_back = value
 
     @property
-    def eviction_strategy(self):
-        return self.tree_core.eviction_strategy
-
-    @property
     def device(self):
         return self.tree_core.device
 
@@ -2153,27 +2154,3 @@ class UnifiedRadixCache(BasePrefixCache):
     @property
     def root_node(self):
         return self.tree_core.root_node
-
-    @property
-    def lru_lists(self):
-        return self.tree_core.lru_lists
-
-    @property
-    def host_lru_lists(self):
-        return self.tree_core.host_lru_lists
-
-    @property
-    def component_evictable_size_(self):
-        return self.tree_core.component_evictable_size_
-
-    @property
-    def component_protected_size_(self):
-        return self.tree_core.component_protected_size_
-
-    @property
-    def evictable_device_leaves(self):
-        return self.tree_core.evictable_device_leaves
-
-    @property
-    def evictable_host_leaves(self):
-        return self.tree_core.evictable_host_leaves

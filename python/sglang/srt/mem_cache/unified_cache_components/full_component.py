@@ -64,7 +64,7 @@ class FullComponent(TreeComponent):
         ct = self.component_type
         kv_host_hit = 0
         node = result.best_match_node
-        root_node = self.cache.root_node
+        root_node = self.tree_core.root_node
         while node is not result.last_device_node and node is not root_node:
             full_host = node.component_data[ct].host_value
             if full_host is not None:
@@ -106,7 +106,7 @@ class FullComponent(TreeComponent):
         if EvictLayer.DEVICE in target and cd.value is not None:
             device_frees[self.component_type].append(cd.value)
             freed = len(cd.value)
-            self.cache.component_evictable_size_[self.component_type] -= freed
+            self.tree_core.component_evictable_size_[self.component_type] -= freed
             # NOTE: cd.value = None is deferred to _cascade_evict (Full as trigger)
             # because SWA's free_swa still needs to read Full.value.
             # cd.value = None
@@ -126,8 +126,8 @@ class FullComponent(TreeComponent):
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
         self._evict_device_heap = [
-            (self.cache.eviction_strategy.get_priority(n), n)
-            for n in self.cache.evictable_device_leaves
+            (self.tree_core.eviction_strategy.get_priority(n), n)
+            for n in self.tree_core.evictable_device_leaves
         ]
         heapq.heapify(self._evict_device_heap)
 
@@ -141,16 +141,16 @@ class FullComponent(TreeComponent):
         if (
             lv is not None
             and lv.parent is not None
-            and lv.parent in self.cache.evictable_device_leaves
+            and lv.parent in self.tree_core.evictable_device_leaves
         ):
             heapq.heappush(
                 self._evict_device_heap,
-                (self.cache.eviction_strategy.get_priority(lv.parent), lv.parent),
+                (self.tree_core.eviction_strategy.get_priority(lv.parent), lv.parent),
             )
         self._evict_device_last_node = None
         while tracker[ct] < self._evict_device_request_cnt and self._evict_device_heap:
             _, x = heapq.heappop(self._evict_device_heap)
-            if x not in self.cache.evictable_device_leaves:
+            if x not in self.tree_core.evictable_device_leaves:
                 continue
             self._evict_device_last_node = x
             return x
@@ -168,20 +168,23 @@ class FullComponent(TreeComponent):
     ) -> None:
         """Evict host leaves to free KV host pool space."""
         heap = [
-            (self.cache.eviction_strategy.get_priority(n), n)
-            for n in self.cache.evictable_host_leaves
+            (self.tree_core.eviction_strategy.get_priority(n), n)
+            for n in self.tree_core.evictable_host_leaves
         ]
         heapq.heapify(heap)
         ct = self.component_type
         while tracker[ct] < num_tokens and heap:
             _, x = heapq.heappop(heap)
-            if x not in self.cache.evictable_host_leaves:
+            if x not in self.tree_core.evictable_host_leaves:
                 continue
-            self.cache.tree_core._evict_host_leaf(x, tracker, device_frees)
-            if x.parent is not None and x.parent in self.cache.evictable_host_leaves:
+            self.tree_core._evict_host_leaf(x, tracker, device_frees)
+            if (
+                x.parent is not None
+                and x.parent in self.tree_core.evictable_host_leaves
+            ):
                 heapq.heappush(
                     heap,
-                    (self.cache.eviction_strategy.get_priority(x.parent), x.parent),
+                    (self.tree_core.eviction_strategy.get_priority(x.parent), x.parent),
                 )
 
     def acquire_component_lock(
@@ -195,13 +198,14 @@ class FullComponent(TreeComponent):
         # Only the last host node needs to be protected.
         if lock_host:
             cd = node.component_data[ct]
-            if cd.host_value is None:
+            # write_back mode: the anchor may be device-only (no host_value); pin it anyway.
+            if cd.host_value is None and not self.tree_core.is_write_back:
                 return result
             cd.host_lock_ref += 1
-            self.cache.tree_core._update_evictable_leaf_sets(node)
+            self.tree_core._update_evictable_leaf_sets(node)
             return result
 
-        root = self.cache.root_node
+        root = self.tree_core.root_node
         cur = node
 
         # Skip the bottom evicted segment
@@ -218,11 +222,11 @@ class FullComponent(TreeComponent):
             ), f"FULL invariant broken: evicted ancestor {cur.id} above device-on segment"
             if cd.lock_ref == 0:
                 key_len = len(cd.value)
-                self.cache.component_evictable_size_[ct] -= key_len
-                self.cache.component_protected_size_[ct] += key_len
+                self.tree_core.component_evictable_size_[ct] -= key_len
+                self.tree_core.component_protected_size_[ct] += key_len
                 delta += key_len
             cd.lock_ref += 1
-            self.cache.evictable_device_leaves.discard(cur)
+            self.tree_core.evictable_device_leaves.discard(cur)
             cur = cur.parent
         result.delta = delta
         return result
@@ -236,13 +240,16 @@ class FullComponent(TreeComponent):
         ct = self.component_type
         if lock_host:
             cd = node.component_data[ct]
-            if cd.host_value is None or cd.host_lock_ref == 0:
+            if cd.host_lock_ref == 0:
+                return
+            # Mirror of `acquire`. write_back uses a pure counter.
+            if cd.host_value is None and not self.tree_core.is_write_back:
                 return
             cd.host_lock_ref -= 1
-            self.cache.tree_core._update_evictable_leaf_sets(node)
+            self.tree_core._update_evictable_leaf_sets(node)
             return
 
-        root = self.cache.root_node
+        root = self.tree_core.root_node
         skip_lock_node_ids = params.skip_lock_node_ids.get(ct, ()) if params else ()
         cur = node
         while cur != root:
@@ -255,11 +262,11 @@ class FullComponent(TreeComponent):
 
             if cd.lock_ref == 1:
                 key_len = len(cd.value)
-                self.cache.component_evictable_size_[ct] += key_len
-                self.cache.component_protected_size_[ct] -= key_len
+                self.tree_core.component_evictable_size_[ct] += key_len
+                self.tree_core.component_protected_size_[ct] -= key_len
             cd.lock_ref -= 1
             if cd.lock_ref == 0:
-                self.cache.tree_core._update_evictable_leaf_sets(cur)
+                self.tree_core._update_evictable_leaf_sets(cur)
             cur = cur.parent
 
     # ---- HiCache Hooks ----
@@ -328,7 +335,7 @@ class FullComponent(TreeComponent):
 
         elif phase == CacheTransferPhase.LOAD_BACK:
             if not transfers or transfers[0].device_indices is None:
-                self.cache.tree_core._update_evictable_leaf_sets(node)
+                self.tree_core._update_evictable_leaf_sets(node)
                 return
 
             xfer = transfers[0]
@@ -340,7 +347,7 @@ class FullComponent(TreeComponent):
                 cd.value = device_indices[offset : offset + n_len].clone()
                 offset += n_len
                 # Full uses leaf sets, not LRU
-                self.cache.component_evictable_size_[ct] += n_len
-                self.cache.tree_core._update_evictable_leaf_sets(n)
+                self.tree_core.component_evictable_size_[ct] += n_len
+                self.tree_core._update_evictable_leaf_sets(n)
 
-            self.cache.tree_core._update_evictable_leaf_sets(node)
+            self.tree_core._update_evictable_leaf_sets(node)

@@ -132,24 +132,24 @@ class MambaComponent(TreeComponent):
         assert params.mamba_value is not None
         if is_new_leaf:
             node.component_data[self.component_type].value = params.mamba_value
-            self.cache.lru_lists[self.component_type].insert_mru(node)
-            self.cache.component_evictable_size_[self.component_type] += len(
+            self.tree_core.lru_lists[self.component_type].insert_mru(node)
+            self.tree_core.component_evictable_size_[self.component_type] += len(
                 params.mamba_value
             )
             return
         if node.component_data[self.component_type].value is None:
             node.component_data[self.component_type].value = params.mamba_value
             # move from host LRU to device LRU
-            host_lru = self.cache.host_lru_lists[self.component_type]
+            host_lru = self.tree_core.host_lru_lists[self.component_type]
             if host_lru.in_list(node):
                 host_lru.remove_node(node)
-            self.cache.lru_lists[self.component_type].insert_mru(node)
-            self.cache.component_evictable_size_[self.component_type] += len(
+            self.tree_core.lru_lists[self.component_type].insert_mru(node)
+            self.tree_core.component_evictable_size_[self.component_type] += len(
                 params.mamba_value
             )
             node.last_access_time = get_and_increase_time_counter()
             return
-        self.cache.lru_lists[self.component_type].reset_node_mru(node)
+        self.tree_core.lru_lists[self.component_type].reset_node_mru(node)
         node.last_access_time = get_and_increase_time_counter()
         result.mamba_exist = True
 
@@ -177,11 +177,11 @@ class MambaComponent(TreeComponent):
         if EvictLayer.DEVICE in target and cd.value is not None:
             device_frees[self.component_type].append(cd.value)
             freed = len(cd.value)
-            self.cache.component_evictable_size_[self.component_type] -= freed
+            self.tree_core.component_evictable_size_[self.component_type] -= freed
             cd.value = None
 
         # Host layer
-        host_lru = self.cache.host_lru_lists[self.component_type]
+        host_lru = self.tree_core.host_lru_lists[self.component_type]
         if EvictLayer.HOST in target and cd.host_value is not None:
             host_freed = len(cd.host_value)
             if self._mamba_pool_host is not None:
@@ -208,7 +208,7 @@ class MambaComponent(TreeComponent):
         lock_host: bool = False,
     ) -> IncLockRefResult:
         ct = self.component_type
-        if node is self.cache.root_node:
+        if node is self.tree_core.root_node:
             return result
         cd = node.component_data[ct]
         value = cd.host_value if lock_host else cd.value
@@ -219,15 +219,15 @@ class MambaComponent(TreeComponent):
 
         if lock_host:
             if cd.host_lock_ref == 0:
-                host_lru = self.cache.host_lru_lists[ct]
+                host_lru = self.tree_core.host_lru_lists[ct]
                 if host_lru.in_list(node):
                     host_lru.remove_node(node)
             cd.host_lock_ref += 1
         else:
             if cd.lock_ref == 0:
                 vlen = len(value)
-                self.cache.component_evictable_size_[ct] -= vlen
-                self.cache.component_protected_size_[ct] += vlen
+                self.tree_core.component_evictable_size_[ct] -= vlen
+                self.tree_core.component_protected_size_[ct] += vlen
             cd.lock_ref += 1
         return result
 
@@ -238,7 +238,7 @@ class MambaComponent(TreeComponent):
         lock_host: bool = False,
     ) -> None:
         ct = self.component_type
-        if node is self.cache.root_node:
+        if node is self.tree_core.root_node:
             return
         cd = node.component_data[ct]
         skip_lock_node_ids = params.skip_lock_node_ids.get(ct, ()) if params else ()
@@ -249,7 +249,7 @@ class MambaComponent(TreeComponent):
         if lock_host:
             cd.host_lock_ref -= 1
             if cd.host_lock_ref == 0 and cd.value is None and cd.host_value is not None:
-                host_lru = self.cache.host_lru_lists[ct]
+                host_lru = self.tree_core.host_lru_lists[ct]
                 if not host_lru.in_list(node):
                     host_lru.insert_mru(node)
             return
@@ -257,8 +257,8 @@ class MambaComponent(TreeComponent):
         if cd.lock_ref > 0:
             if cd.lock_ref == 1:
                 vlen = len(value)
-                self.cache.component_evictable_size_[ct] += vlen
-                self.cache.component_protected_size_[ct] -= vlen
+                self.tree_core.component_evictable_size_[ct] += vlen
+                self.tree_core.component_protected_size_[ct] -= vlen
             cd.lock_ref -= 1
 
     def _alloc_mamba_slot(self) -> torch.Tensor:
@@ -467,11 +467,11 @@ class MambaComponent(TreeComponent):
                 cd.value = transfer.device_indices.clone()
                 count = len(cd.value)
                 # Move from host LRU to device LRU
-                host_lru = self.cache.host_lru_lists[ct]
+                host_lru = self.tree_core.host_lru_lists[ct]
                 if host_lru.in_list(node):
                     host_lru.remove_node(node)
-                self.cache.lru_lists[ct].insert_mru(node)
-                self.cache.component_evictable_size_[ct] += count
+                self.tree_core.lru_lists[ct].insert_mru(node)
+                self.tree_core.component_evictable_size_[ct] += count
 
         elif phase == CacheTransferPhase.PREFETCH:
             if not transfers:
@@ -483,7 +483,7 @@ class MambaComponent(TreeComponent):
                 and pool_storage_result.extra_pool_hit_pages.get(PoolName.MAMBA, 0) >= 1
             )
             target_node = (
-                self.cache.tree_core.node_by_id(insert_result.inserted_host_node)
+                self.tree_core.node_by_id(insert_result.inserted_host_node)
                 if insert_result is not None
                 and insert_result.inserted_host_node is not None
                 else None
@@ -503,7 +503,7 @@ class MambaComponent(TreeComponent):
 
             target_node.component_data[ct].host_value = host_indices.clone()
             if target_node.component_data[ct].value is None:
-                host_lru = self.cache.host_lru_lists[ct]
+                host_lru = self.tree_core.host_lru_lists[ct]
                 if not host_lru.in_list(target_node):
                     host_lru.insert_mru(target_node)
             if insert_result is not None:
@@ -512,7 +512,7 @@ class MambaComponent(TreeComponent):
     def evict_device_start(self, request_cnt: int) -> None:
         """Begin the device-eviction walk from this component's LRU cursor."""
         self._evict_device_request_cnt = request_cnt
-        self._evict_device_cursor = self.cache.lru_lists[
+        self._evict_device_cursor = self.tree_core.lru_lists[
             self.component_type
         ].get_lru_no_lock()
 
@@ -525,7 +525,7 @@ class MambaComponent(TreeComponent):
         Internal nodes are tombstoned inline (no IO); the cursor is re-validated
         (reset to LRU head) if the previous node's eviction removed it."""
         ct = self.component_type
-        lru = self.cache.lru_lists[ct]
+        lru = self.tree_core.lru_lists[ct]
         if self._evict_device_cursor is not None and not lru.in_list(
             self._evict_device_cursor
         ):
@@ -537,20 +537,18 @@ class MambaComponent(TreeComponent):
         ):
             x = self._evict_device_cursor
             assert x.component_data[ct].value is not None
-            if x in self.cache.evictable_device_leaves:
+            if x in self.tree_core.evictable_device_leaves:
                 self._evict_device_cursor = lru.get_prev_no_lock(x)
                 return x
             x_next = lru.get_prev_no_lock(x)
-            self.cache.tree_core._evict_component_and_detach_lru(
+            self.tree_core._evict_component_and_detach_lru(
                 x,
                 self,
                 target=EvictLayer.DEVICE,
                 tracker=tracker,
                 device_frees=device_frees,
             )
-            self.cache.tree_core._cascade_evict(
-                x, self, tracker, device_frees=device_frees
-            )
+            self.tree_core._cascade_evict(x, self, tracker, device_frees=device_frees)
             self._evict_device_cursor = x_next
         return None
 
@@ -568,26 +566,26 @@ class MambaComponent(TreeComponent):
         Internal nodes: private tombstone (free host mamba only).
         Host leaves: atomic eviction via _evict_host_leaf."""
         ct = self.component_type
-        host_lru = self.cache.host_lru_lists[ct]
+        host_lru = self.tree_core.host_lru_lists[ct]
         x = host_lru.get_lru_no_host_lock()
         while tracker[ct] < num_tokens and x is not None and host_lru.in_list(x):
             x_next = host_lru.get_prev_no_host_lock(x)
             cd = x.component_data[ct]
-            if x in self.cache.evictable_host_leaves:
+            if x in self.tree_core.evictable_host_leaves:
                 # Host leaf: atomic eviction (all components host + delete)
-                self.cache.tree_core._evict_host_leaf(x, tracker, device_frees)
+                self.tree_core._evict_host_leaf(x, tracker, device_frees)
             else:
                 # Internal: tombstone Mamba + cascade
                 assert cd.host_value is not None
-                self.cache.tree_core._evict_component_and_detach_lru(
+                self.tree_core._evict_component_and_detach_lru(
                     x,
                     self,
                     target=EvictLayer.HOST,
                     tracker=tracker,
                     device_frees=device_frees,
                 )
-                self.cache.tree_core._cascade_evict(
+                self.tree_core._cascade_evict(
                     x, self, tracker, device_frees=device_frees, target=EvictLayer.HOST
                 )
-                self.cache.tree_core._update_evictable_leaf_sets(x)
+                self.tree_core._update_evictable_leaf_sets(x)
             x = x_next
