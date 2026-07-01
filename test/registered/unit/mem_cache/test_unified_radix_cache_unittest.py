@@ -49,6 +49,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceKV,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
+    SwaRemapping,
 )
 from sglang.srt.mem_cache.unified_cache_components.tree_component import (
     CacheTransferPhase,
@@ -3926,9 +3927,14 @@ class UnifiedRadixCacheSuite:
         # Snapshot pre-commit state for invariants checks.
         pre_evictable = tree.tree_core.component_evictable_size_[ComponentType.SWA]
 
+        load_actions = []
         swa_comp.commit_hicache_transfer(
-            chain[-1], CacheTransferPhase.LOAD_BACK, transfers=transfers
+            chain[-1],
+            CacheTransferPhase.LOAD_BACK,
+            transfers=transfers,
+            cache_actions=load_actions,
         )
+        tree._apply_cache_actions(load_actions)
 
         # (1) cd.value restored, host LRU -> device LRU swap done.
         offset = 0
@@ -3959,6 +3965,23 @@ class UnifiedRadixCacheSuite:
             tree.tree_core.component_evictable_size_[ComponentType.SWA] - pre_evictable,
             n_swa,
         )
+
+    def test_swa_remapping_rejects_length_mismatch(self):
+        """A SwaRemapping with mismatched full/swa lengths is rejected on apply."""
+        if self._skip_unsupported_hicache_test():
+            return
+        if ComponentType.SWA not in self.cfg.components:
+            self.skipTest("requires the SWA component")
+        tree, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(tree, write_policy="write_back")
+        full = torch.tensor([1, 2], dtype=torch.int64, device=tree.device)
+        swa = torch.tensor([1], dtype=torch.int64, device=tree.device)
+        # Per-pair token-count mismatch is rejected.
+        with self.assertRaises(AssertionError):
+            tree._apply_cache_actions([SwaRemapping([full], [swa])])
+        # A mismatched number of full vs swa chunks is rejected.
+        with self.assertRaises(AssertionError):
+            tree._apply_cache_actions([SwaRemapping([full], [swa, swa])])
 
     def _swa_anchor_chain_tokens(self, num_pages: int) -> list[int]:
         """Reproduce the token sequence used by _build_chain_pages."""
@@ -4082,9 +4105,14 @@ class UnifiedRadixCacheSuite:
         new_swa = allocator.swa_attn_allocator.alloc(int(xfer.host_indices.numel()))
         self.assertIsNotNone(new_swa)
         xfer.device_indices = new_swa
+        load_actions = []
         tree.components[ComponentType.SWA].commit_hicache_transfer(
-            leaf, CacheTransferPhase.LOAD_BACK, transfers=[xfer]
+            leaf,
+            CacheTransferPhase.LOAD_BACK,
+            transfers=[xfer],
+            cache_actions=load_actions,
         )
+        tree._apply_cache_actions(load_actions)
 
         load_back_lock = tree.inc_lock_ref(leaf.id)
         request_lock = tree.inc_lock_ref(leaf.id)
@@ -4273,7 +4301,7 @@ class UnifiedRadixCacheSuite:
         self.assertIsNotNone(new_mamba)
         xfer.device_indices = new_mamba
         tree.components[ComponentType.MAMBA].commit_hicache_transfer(
-            node, CacheTransferPhase.LOAD_BACK, transfers=[xfer]
+            node, CacheTransferPhase.LOAD_BACK, transfers=[xfer], cache_actions=[]
         )
 
         load_back_lock = tree.inc_lock_ref(node.id)

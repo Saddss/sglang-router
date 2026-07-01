@@ -56,6 +56,17 @@ class BackupKV(NamedTuple):
     specs: list[BackupKVSpec]
 
 
+class SwaRemapping(NamedTuple):
+    """Rebuild the SWA allocator's full->swa index mapping for loaded chunks."""
+
+    full_indices: list[torch.Tensor]
+    swa_indices: list[torch.Tensor]
+
+
 CacheAction = (
-    ReplaceWriteThroughOnNodeSplit | FreeDeviceKV | FreeComponentDeviceKV | BackupKV
+    ReplaceWriteThroughOnNodeSplit
+    | FreeDeviceKV
+    | FreeComponentDeviceKV
+    | BackupKV
+    | SwaRemapping
 )

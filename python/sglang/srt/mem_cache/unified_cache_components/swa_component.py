@@ -19,6 +19,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
 )
+from sglang.srt.mem_cache.unified_cache.cache_action import SwaRemapping
 from sglang.srt.mem_cache.unified_cache_components.tree_component import (
     BASE_COMPONENT_TYPE,
     CacheTransferPhase,
@@ -756,6 +757,7 @@ class SWAComponent(TreeComponent):
         phase: CacheTransferPhase,
         transfers: list[PoolTransfer] = (),
         *,
+        cache_actions: list[CacheAction],
         insert_result: Optional[InsertResult] = None,
         pool_storage_result: Optional[PoolTransferResult] = None,
     ) -> None:
@@ -772,8 +774,9 @@ class SWAComponent(TreeComponent):
             assert transfers and transfers[0].device_indices is not None
             xfer = transfers[0]
             device_indices = xfer.device_indices
-            allocator = self.cache.token_to_kv_pool_allocator
 
+            full_chunks: list[torch.Tensor] = []
+            swa_chunks: list[torch.Tensor] = []
             offset = 0
             for n in xfer.nodes_to_load or []:
                 cd_n = n.component_data[ct]
@@ -782,10 +785,13 @@ class SWAComponent(TreeComponent):
                 swa_chunk = device_indices[offset : offset + n_tokens].clone()
                 self._restore_device_value(n, swa_chunk)
                 assert cd_full_n.value is not None and len(cd_full_n.value) == n_tokens
-                # rebuild the mapping for the loaded SWA chunk
-                allocator.set_full_to_swa_mapping(cd_full_n.value, swa_chunk)
+                full_chunks.append(cd_full_n.value)
+                swa_chunks.append(swa_chunk)
                 offset += n_tokens
             assert offset == len(xfer.host_indices)
+            # rebuild the mapping for the loaded SWA chunk, defer to orchestrator level
+            if full_chunks:
+                cache_actions.append(SwaRemapping(full_chunks, swa_chunks))
             return
 
         if phase == CacheTransferPhase.PREFETCH:

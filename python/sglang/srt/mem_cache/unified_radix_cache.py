@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceKV,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
+    SwaRemapping,
 )
 
 # UnifiedTreeNode / UnifiedLRUList / COMPONENT_REGISTRY live on the tree core;
@@ -678,6 +679,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self._apply_free_component_device_kv(action)
         elif isinstance(action, BackupKV):
             self._execute_and_commit_kv_backup(action)
+        elif isinstance(action, SwaRemapping):
+            assert len(action.full_indices) == len(action.swa_indices)
+            for full, swa in zip(action.full_indices, action.swa_indices):
+                self.token_to_kv_pool_allocator.set_full_to_swa_mapping(full, swa)
         else:
             raise AssertionError(f"unhandled CacheAction: {type(action).__name__}")
 
@@ -931,8 +936,12 @@ class UnifiedRadixCache(BasePrefixCache):
             self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
 
-        # Commit the loaded KV back onto the node.
-        self.tree_core.commit_load_back(node_id, device_indices, kv_xfer, comp_xfers)
+        # Commit the loaded KV back onto the node + apply its emitted actions.
+        self._apply_cache_actions(
+            self.tree_core.commit_load_back(
+                node_id, device_indices, kv_xfer, comp_xfers
+            )
+        )
 
         self.ongoing_load_back[node_id] = _OngoingLoadBack(
             node_id,
@@ -1226,6 +1235,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 last_host_node,
                 CacheTransferPhase.PREFETCH,
                 xfers,
+                cache_actions=insert_result.cache_actions,
                 insert_result=insert_result,
                 pool_storage_result=operation.pool_storage_result,
             )

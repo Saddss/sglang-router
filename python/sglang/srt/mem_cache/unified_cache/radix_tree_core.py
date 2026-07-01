@@ -865,18 +865,22 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
     ) -> None:
         """Commit a successful backup to the node."""
         node = self.node_by_id(node_id)
+        cache_actions: list[CacheAction] = []
         kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=host_indices)
         self.components[BASE_COMPONENT_TYPE].commit_hicache_transfer(
             node,
             CacheTransferPhase.BACKUP_HOST,
             transfers=[kv_xfer],
+            cache_actions=cache_actions,
         )
         for ct, xfers in comp_xfers.items():
             self.components[ct].commit_hicache_transfer(
                 node,
                 CacheTransferPhase.BACKUP_HOST,
                 transfers=xfers,
+                cache_actions=cache_actions,
             )
+        assert not cache_actions  # BACKUP_HOST emits no actions
 
     def build_load_back_spec(
         self, node_id: NodeId, req=None
@@ -903,14 +907,17 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         device_indices: torch.Tensor,
         kv_xfer: PoolTransfer,
         comp_xfers: dict[ComponentType, list[PoolTransfer]],
-    ) -> None:
-        """Commit a successful H->D load-back onto the node."""
+    ) -> list[CacheAction]:
+        """Commit a successful H->D load-back onto the node; the SWA full->swa mapping
+        rebuild is deferred to the orchestration layer."""
         node = self.node_by_id(node_id)
+        cache_actions: list[CacheAction] = []
         kv_xfer.device_indices = device_indices
         self.components[BASE_COMPONENT_TYPE].commit_hicache_transfer(
             node,
             CacheTransferPhase.LOAD_BACK,
             [kv_xfer],
+            cache_actions=cache_actions,
         )
         for loaded in kv_xfer.nodes_to_load or ():
             self._record_store_event(loaded, medium=StorageMedium.GPU)
@@ -919,8 +926,10 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
                 node,
                 CacheTransferPhase.LOAD_BACK,
                 xfers,
+                cache_actions=cache_actions,
             )
         self._update_evictable_leaf_sets(node)
+        return cache_actions
 
     def _build_backup_kv_action(
         self, node: UnifiedTreeNode, write_back: bool = False

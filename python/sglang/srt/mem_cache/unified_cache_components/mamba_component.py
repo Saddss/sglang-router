@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.unified_cache_components.tree_component import (
 from sglang.srt.server_args import get_global_server_args
 
 if TYPE_CHECKING:
+    from sglang.srt.mem_cache.unified_cache.cache_action import CacheAction
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.unified_radix_cache import (
@@ -448,6 +449,7 @@ class MambaComponent(TreeComponent):
         phase: CacheTransferPhase,
         transfers: list[PoolTransfer] = (),
         *,
+        cache_actions: list[CacheAction],
         insert_result: Optional[InsertResult] = None,
         pool_storage_result: Optional[PoolTransferResult] = None,
     ) -> None:
