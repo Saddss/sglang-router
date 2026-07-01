@@ -774,12 +774,12 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller is not None
             and self.cache_controller.write_policy == "write_back"
         )
-        should_backup = self.tree_core._evict_device_leaf_and_check_should_backup(
+        backup_kv = self.tree_core._evict_device_leaf(
             node, tracker, device_frees, is_write_back
         )
-        if should_backup:
-            # The tree deferred to us for the backup IO; demote on success.
-            if self.write_backup(node, write_back=True) > 0:
+        if backup_kv is not None:
+            # The tree handed us the backup IO; execute then demote on success.
+            if self._execute_and_commit_kv_backup(backup_kv, write_back=True) > 0:
                 self.writing_check(write_back=True)
                 self.tree_core._backup_to_host(node, tracker, device_frees=device_frees)
 

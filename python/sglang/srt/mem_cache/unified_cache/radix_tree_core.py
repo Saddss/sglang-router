@@ -739,19 +739,20 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         )
         self._update_evictable_leaf_sets(node.parent)
 
-    def _evict_device_leaf_and_check_should_backup(
+    def _evict_device_leaf(
         self,
         node: UnifiedTreeNode,
         tracker: dict[ComponentType, int],
         device_frees: dict[ComponentType, list[torch.Tensor]],
         is_write_back: bool,
-    ) -> bool:
+    ) -> Optional[BackupKV]:
         """Evict one device leaf (demote if backuped, delete if write-through);
-        return True if an unbacked write-back node still needs a backup + demote."""
+        for an unbacked write-back node, return the BackupKV for the Controller to
+        execute and then demote, else None."""
         assert self._is_device_leaf(node), f"node {node.id} is not a D-leaf"
         if not node.backuped:
             if is_write_back:
-                return True
+                return self._build_backup_kv_action(node, write_back=True)
             # Write-through: node has no backup, delete entirely.
             self._record_remove_event(node, medium=StorageMedium.GPU)
             for comp in self._components_tuple:
@@ -769,9 +770,9 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             self._iteratively_delete_tombstone_leaf(
                 node, tracker, device_frees=device_frees
             )
-            return False
+            return None
         self._backup_to_host(node, tracker, device_frees=device_frees)
-        return False
+        return None
 
     def _evict_host_leaf(
         self,

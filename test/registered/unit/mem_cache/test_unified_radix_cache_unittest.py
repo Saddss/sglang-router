@@ -2963,7 +2963,7 @@ class UnifiedRadixCacheSuite:
         )
 
     def test_hicache_evict_device_leaf_aborts_demote_when_backup_fails(self):
-        """when write_backup cannot allocate host pool,
+        """when the D->H backup returns 0 (cannot allocate host pool),
         _evict_device_leaf should not evict it to host."""
         if self._skip_unsupported_hicache_test():
             return
@@ -2981,7 +2981,7 @@ class UnifiedRadixCacheSuite:
 
         tracker = {c: 0 for c in tree.tree_components}
         device_frees = defaultdict(list)
-        with mock.patch.object(tree, "write_backup", return_value=0):
+        with mock.patch.object(tree, "_execute_and_commit_kv_backup", return_value=0):
             tree._evict_device_leaf(node, tracker, device_frees)
         tree._drain_device_frees(device_frees)
 
