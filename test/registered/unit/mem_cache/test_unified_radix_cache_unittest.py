@@ -159,13 +159,13 @@ class _FakeFullComponent(TreeComponent):
     def release_component_lock(self, node, params):
         return None
 
-    def evict_device_start(self, request_cnt) -> None:
+    def _evict_device_start(self, request_cnt) -> None:
         pass
 
-    def evict_device_next_node(self, tracker, device_frees):
+    def _evict_device_next_node(self, tracker, device_frees):
         return None
 
-    def evict_device_end(self) -> None:
+    def _evict_device_end(self) -> None:
         pass
 
 
@@ -223,6 +223,13 @@ class TestUnifiedTreeNodeGetPrefixHashValues(CustomTestCase):
         n4.parent = n3
         n4.hash_value = ["h4"]
         self.assertEqual(n4.get_prefix_hash_values(n3), ["h1", "h2", "h3"])
+
+
+def _write_backup(tree, node, write_back: bool = False) -> int:
+    """Back up one node's KV D->H via the tree's build+execute primitives."""
+    return tree._execute_and_commit_kv_backup(
+        tree.tree_core._build_backup_kv_action(node, write_back), write_back
+    )
 
 
 def build_fixture(cfg: CacheConfig, *, enable_kv_cache_events: bool = False):
@@ -501,7 +508,7 @@ class TestUnifiedRadixCacheKVEvents(CustomTestCase):
         tree.load_back_threshold = 0
 
     def _backup_node(self, tree, node):
-        backed_up = tree.write_backup(node, write_back=True)
+        backed_up = _write_backup(tree, node, write_back=True)
         self.assertGreater(backed_up, 0)
         tree.writing_check(write_back=True)
 
@@ -590,7 +597,7 @@ class TestUnifiedRadixCacheKVEvents(CustomTestCase):
 
         self._insert(tree, allocator, [1, 2, 3, 4])
         node = self._leaf_for(tree, [1, 2, 3, 4])
-        backed_up = tree.write_backup(node, write_back=True)
+        backed_up = _write_backup(tree, node, write_back=True)
         self.assertGreater(backed_up, 0)
 
         # Split the node while its write-through DMA is still pending.
@@ -1612,7 +1619,7 @@ class UnifiedRadixCacheSuite:
             self.assertTrue(desc.backuped, "desc must be backuped before demote")
             tracker = {ct: 0 for ct in tree.tree_components}
             device_frees = defaultdict(list)
-            tree.tree_core._backup_to_host(desc, tracker, device_frees=device_frees)
+            tree.tree_core._demote(desc, tracker, device_frees=device_frees)
             tree._drain_device_frees(device_frees)
             self.assertTrue(desc.evicted, "desc should be D->H demoted")
             self.assertIsNone(desc.component_data[ComponentType.FULL].value)
@@ -2900,7 +2907,7 @@ class UnifiedRadixCacheSuite:
         for ancestor in reversed(chain):
             if ancestor.backuped:
                 continue
-            backed_up = tree.write_backup(ancestor, write_back=True)
+            backed_up = _write_backup(tree, ancestor, write_back=True)
             self.assertGreater(backed_up, 0)
         tree.writing_check(write_back=True)
         self.assertTrue(node.backuped)
@@ -2963,8 +2970,9 @@ class UnifiedRadixCacheSuite:
         )
 
     def test_hicache_evict_device_leaf_aborts_demote_when_backup_fails(self):
-        """when the D->H backup returns 0 (cannot allocate host pool),
-        _evict_device_leaf should not evict it to host."""
+        """The tree op defers a write-back victim's demote: it returns a BackupKV
+        without freeing device, and _demote requires a completed backup, so a
+        failed backup leaves the node recoverable on device."""
         if self._skip_unsupported_hicache_test():
             return
         tree, allocator, req_to_token_pool = build_fixture(self.cfg)
@@ -2981,19 +2989,49 @@ class UnifiedRadixCacheSuite:
 
         tracker = {c: 0 for c in tree.tree_components}
         device_frees = defaultdict(list)
-        with mock.patch.object(tree, "_execute_and_commit_kv_backup", return_value=0):
-            tree._evict_device_leaf(node, tracker, device_frees)
+        # Tree op defers: returns a BackupKV and leaves the node on device (no demote).
+        backup_kv = tree.tree_core.evict_device_leaf(
+            node.id, tracker, device_frees, is_write_back=True
+        )
+        self.assertIsNotNone(backup_kv)
         tree._drain_device_frees(device_frees)
 
         self.assertFalse(node.evicted)
         self.assertIsNotNone(node.component_data[ct].value)
         self.assertIsNone(node.component_data[ct].host_value)
 
+        # Demote needs a completed backup: _demote asserts on the un-backed node.
         with self.assertRaises(AssertionError):
-            tree.tree_core._backup_to_host(
-                node, {c: 0 for c in tree.tree_components}, defaultdict(list)
+            tree.tree_core.demote(
+                node.id, {c: 0 for c in tree.tree_components}, defaultdict(list)
             )
 
+        tree.sanity_check()
+
+    def test_hicache_evict_keeps_node_on_device_when_backup_fails(self):
+        """evict(): a failed write-back backup skips the demote, leaving the node
+        device-resident and recoverable."""
+        if self._skip_unsupported_hicache_test():
+            return
+        tree, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(tree, write_policy="write_back")
+        ct = ComponentType.FULL
+
+        seq = self._make_seq(1, 2)
+        self._insert(tree, allocator, req_to_token_pool, seq)
+        m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
+        node = tree.resolve_node_handle(m.last_device_node)
+        self.assertIsNot(node, tree.root_node)
+        self.assertFalse(node.backuped)
+        self.assertFalse(node.evicted)
+
+        # Backup IO fails (returns 0): evict() must skip the demote.
+        with mock.patch.object(tree, "_execute_and_commit_kv_backup", return_value=0):
+            tree.evict(EvictParams(num_tokens=len(seq)))
+
+        self.assertFalse(node.evicted)
+        self.assertIsNotNone(node.component_data[ct].value)
+        self.assertIsNone(node.component_data[ct].host_value)
         tree.sanity_check()
 
     def test_hicache_node_states(self):
@@ -3023,7 +3061,7 @@ class UnifiedRadixCacheSuite:
         self.assertFalse(node.evicted)
         tree.sanity_check()
 
-    def test_hicache_backup_to_host(self):
+    def test_hicache_demote(self):
         """Evicting a backed-up device leaf demotes it to host-only state."""
         if self._skip_unsupported_hicache_test():
             return
@@ -3369,7 +3407,7 @@ class UnifiedRadixCacheSuite:
 
         tree.sanity_check()
 
-    def test_hicache_backup_to_host_updates_aux_lru(self):
+    def test_hicache_demote_updates_aux_lru(self):
         """Aux components (MAMBA / SWA) move from device LRU to host LRU on D->H eviction."""
         aux_types = [
             ct

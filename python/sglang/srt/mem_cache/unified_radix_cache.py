@@ -391,20 +391,33 @@ class UnifiedRadixCache(BasePrefixCache):
             ComponentType.SWA: params.swa_num_tokens,
             ComponentType.MAMBA: params.mamba_num,
         }
-        for component in self.tree_core._components_tuple:
-            ct = component.component_type
+        for ct in self.tree_core.component_types:
             request_cnt = request_by_type[ct]
             # Skip eviction walk if request is already met
             if tracker[ct] >= request_cnt:
                 continue
-            component.evict_device_start(request_cnt)
+            self.tree_core.evict_device_start(ct, request_cnt)
             try:
                 while (
-                    node := component.evict_device_next_node(tracker, device_frees)
+                    node_id := self.tree_core.evict_device_next_node(
+                        ct, tracker, device_frees
+                    )
                 ) is not None:
-                    self._evict_device_leaf(node, tracker, device_frees)
+                    backup_kv = self.tree_core.evict_device_leaf(
+                        node_id, tracker, device_frees, self.is_write_back
+                    )
+                    if backup_kv is not None:
+                        # Deferred demote: run the D->H backup, demote only on success.
+                        written = self._execute_and_commit_kv_backup(
+                            backup_kv, write_back=True
+                        )
+                        if written > 0:
+                            self.writing_check(write_back=True)
+                            self.tree_core.demote(
+                                node_id, tracker, device_frees=device_frees
+                            )
             finally:
-                component.evict_device_end()
+                self.tree_core.evict_device_end(ct)
 
         self._drain_device_frees(device_frees)
 
@@ -762,36 +775,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self._drain_device_frees(device_frees)
         return tracker[component_type]
 
-    def _evict_device_leaf(
-        self,
-        node: UnifiedTreeNode,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-    ) -> None:
-        """Evict a device leaf: the tree does the pure eviction and, for an
-        unbacked write-back node, defers the backup IO back to us."""
-        is_write_back = (
-            self.cache_controller is not None
-            and self.cache_controller.write_policy == "write_back"
-        )
-        backup_kv = self.tree_core._evict_device_leaf(
-            node, tracker, device_frees, is_write_back
-        )
-        if backup_kv is not None:
-            # The tree handed us the backup IO; execute then demote on success.
-            if self._execute_and_commit_kv_backup(backup_kv, write_back=True) > 0:
-                self.writing_check(write_back=True)
-                self.tree_core._backup_to_host(node, tracker, device_frees=device_frees)
-
     # ---- HiCache: Backup / LoadBack ----
-
-    def write_backup(self, node: UnifiedTreeNode, write_back: bool = False) -> int:
-        """Backup a node's data from device to host (D->H)."""
-        if self.cache_controller is None:
-            return 0
-        return self._execute_and_commit_kv_backup(
-            self.tree_core._build_backup_kv_action(node, write_back), write_back
-        )
 
     def _execute_and_commit_kv_backup(
         self, action: BackupKV, write_back: bool = False
@@ -1575,7 +1559,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         # Every rank must enter the all_reduce below; ongoing_write_through can
-        # diverge across ranks (e.g. write_backup returning 0 on a subset).
+        # diverge across ranks (e.g. a backup returning 0 on a subset).
         finish_count = 0
         if self.pp_rank == 0:
             for _, finish_event, ack_list in cc.ack_write_queue:

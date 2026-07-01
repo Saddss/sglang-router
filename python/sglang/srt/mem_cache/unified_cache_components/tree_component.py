@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.unified_cache.cache_action import CacheAction
     from sglang.srt.mem_cache.unified_radix_cache import (
+        NodeId,
         UnifiedRadixCache,
         UnifiedTreeNode,
     )
@@ -107,6 +108,7 @@ class TreeComponent(ABC):
     def __init__(self, cache: UnifiedRadixCache, params: CacheInitParams):
         self.cache = cache
         self.tree_core = cache.tree_core
+        self.is_evict_device_ongoing = False
 
     # Subclasses MUST set this as a class attribute (not @property)
     component_type: ComponentType
@@ -295,24 +297,51 @@ class TreeComponent(ABC):
         - Full evict internal: cascades to SWA + Mamba."""
         return 0
 
-    @abstractmethod
     def evict_device_start(self, request_cnt: int) -> None:
         """Begin this component's device-eviction walk (build its cursor/heap)."""
-        ...
+        assert (
+            not self.is_evict_device_ongoing
+        ), f"{self.component_type} device eviction already in progress"
+        self._evict_device_start(request_cnt)
+        self.is_evict_device_ongoing = True
 
-    @abstractmethod
     def evict_device_next_node(
         self,
         tracker: dict[ComponentType, int],
         device_frees: dict[ComponentType, list[torch.Tensor]],
-    ) -> Optional[UnifiedTreeNode]:
+    ) -> Optional[NodeId]:
         """Return the next device-leaf node for the driver to evict, or None.
         Internal nodes are tombstoned inline (no IO)."""
+        assert (
+            self.is_evict_device_ongoing
+        ), f"{self.component_type} device eviction not started"
+        return self._evict_device_next_node(tracker, device_frees)
+
+    def evict_device_end(self) -> None:
+        """Clear this component's device-eviction walk state."""
+        assert (
+            self.is_evict_device_ongoing
+        ), f"{self.component_type} device eviction not started"
+        self._evict_device_end()
+        self.is_evict_device_ongoing = False
+
+    @abstractmethod
+    def _evict_device_start(self, request_cnt: int) -> None:
+        """Build this component's eviction cursor/heap."""
         ...
 
     @abstractmethod
-    def evict_device_end(self) -> None:
-        """Clear this component's device-eviction walk state."""
+    def _evict_device_next_node(
+        self,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+    ) -> Optional[NodeId]:
+        """Advance the walk; return the next device leaf or None."""
+        ...
+
+    @abstractmethod
+    def _evict_device_end(self) -> None:
+        """Clear this component's eviction cursor/heap."""
         ...
 
     @abstractmethod

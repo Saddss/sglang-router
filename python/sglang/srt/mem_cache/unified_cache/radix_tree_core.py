@@ -11,7 +11,7 @@ the Controller and handed back through ``set_components``; the tree never
 references the Controller.
 
 TODO(Jialin): the tree *operations* (match_prefix, insert, evict, the locks,
-write_backup/load_back, the size accessors, sanity_check, ...) still live on
+load_back, the size accessors, sanity_check, ...) still live on
 ``UnifiedRadixCache`` and reach this state through proxy properties; they migrate
 onto ``RadixTreeCore`` (and it inherits ``RadixTreeCoreInterface``) as the split
 completes.
@@ -318,6 +318,11 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         """Install the component drivers built by the Controller."""
         self.components = components
         self._components_tuple = tuple(components.values())
+
+    @property
+    def component_types(self) -> list[ComponentType]:
+        """Installed component types, in eviction order."""
+        return [c.component_type for c in self._components_tuple]
 
     def _new_node(self, priority: int = 0) -> UnifiedTreeNode:
         """Create and register a tree node in the arena."""
@@ -713,14 +718,22 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             self._update_evictable_leaf_sets(parent)
             cur = parent
 
-    def _backup_to_host(
+    def demote(
+        self,
+        node_id: NodeId,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+    ) -> None:
+        """Release a node's device KV once its host copy exists; the node stays in the
+        tree, now host-only."""
+        self._demote(self.node_by_id(node_id), tracker, device_frees)
+
+    def _demote(
         self,
         node: UnifiedTreeNode,
         tracker: dict[ComponentType, int],
         device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
-        """Release a node's device KV once its host copy exists (asserted below);
-        node stays in the tree, now host-only. No device->host copy happens here."""
         assert not node.evicted and node.backuped
         trigger = self.components[BASE_COMPONENT_TYPE]
         self._evict_component_and_detach_lru(
@@ -739,9 +752,30 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         )
         self._update_evictable_leaf_sets(node.parent)
 
-    def _evict_device_leaf(
+    def evict_device_start(
+        self, component_type: ComponentType, request_cnt: int
+    ) -> None:
+        """Begin a component's device-eviction walk for up to request_cnt tokens."""
+        self.components[component_type].evict_device_start(request_cnt)
+
+    def evict_device_next_node(
         self,
-        node: UnifiedTreeNode,
+        component_type: ComponentType,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+    ) -> Optional[NodeId]:
+        """Return the next device leaf to evict for a component, or None when done."""
+        return self.components[component_type].evict_device_next_node(
+            tracker, device_frees
+        )
+
+    def evict_device_end(self, component_type: ComponentType) -> None:
+        """Finish a component's device-eviction walk."""
+        self.components[component_type].evict_device_end()
+
+    def evict_device_leaf(
+        self,
+        node_id: NodeId,
         tracker: dict[ComponentType, int],
         device_frees: dict[ComponentType, list[torch.Tensor]],
         is_write_back: bool,
@@ -749,6 +783,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         """Evict one device leaf (demote if backuped, delete if write-through);
         for an unbacked write-back node, return the BackupKV for the Controller to
         execute and then demote, else None."""
+        node = self.node_by_id(node_id)
         assert self._is_device_leaf(node), f"node {node.id} is not a D-leaf"
         if not node.backuped:
             if is_write_back:
@@ -771,7 +806,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
                 node, tracker, device_frees=device_frees
             )
             return None
-        self._backup_to_host(node, tracker, device_frees=device_frees)
+        self._demote(node, tracker, device_frees=device_frees)
         return None
 
     def _evict_host_leaf(

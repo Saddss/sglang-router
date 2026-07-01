@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.unified_cache_components.tree_component import (
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.unified_radix_cache import (
+        NodeId,
         UnifiedTreeNode,
     )
 
@@ -122,7 +123,7 @@ class FullComponent(TreeComponent):
     def eviction_priority(self, is_leaf: bool) -> int:
         return 0 if is_leaf else 2
 
-    def evict_device_start(self, request_cnt: int) -> None:
+    def _evict_device_start(self, request_cnt: int) -> None:
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
         self._evict_device_heap = [
@@ -131,11 +132,11 @@ class FullComponent(TreeComponent):
         ]
         heapq.heapify(self._evict_device_heap)
 
-    def evict_device_next_node(
+    def _evict_device_next_node(
         self,
         tracker: dict[ComponentType, int],
         device_frees: dict[ComponentType, list[torch.Tensor]],
-    ) -> Optional[UnifiedTreeNode]:
+    ) -> Optional[NodeId]:
         ct = self.component_type
         lv = self._evict_device_last_node
         if (
@@ -153,10 +154,10 @@ class FullComponent(TreeComponent):
             if x not in self.tree_core.evictable_device_leaves:
                 continue
             self._evict_device_last_node = x
-            return x
+            return x.id
         return None
 
-    def evict_device_end(self) -> None:
+    def _evict_device_end(self) -> None:
         self._evict_device_heap = []
         self._evict_device_last_node = None
 
@@ -285,7 +286,7 @@ class FullComponent(TreeComponent):
 
         if phase == CacheTransferPhase.BACKUP_HOST:
             # Full KV backup is handled by the main flow
-            # (write_backup → cache_controller.write on host_value directly).
+            # (cache_controller.write on host_value directly).
             # No extra PoolTransfer needed.
             return None
 

@@ -50,7 +50,8 @@ class BackupKVSpec(NamedTuple):
 
 
 class BackupKV(NamedTuple):
-    """Back up a node and its unbacked ancestors from device to host (write-through)."""
+    """Back up a node and its unbacked ancestors from device to host
+    (write-through or write-back eviction)."""
 
     specs: list[BackupKVSpec]
 

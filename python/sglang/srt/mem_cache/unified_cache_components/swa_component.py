@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.unified_cache.cache_action import CacheAction
     from sglang.srt.mem_cache.unified_radix_cache import (
+        NodeId,
         UnifiedRadixCache,
         UnifiedTreeNode,
     )
@@ -426,18 +427,18 @@ class SWAComponent(TreeComponent):
     def eviction_priority(self, is_leaf: bool) -> int:
         return 0 if is_leaf else 1
 
-    def evict_device_start(self, request_cnt: int) -> None:
+    def _evict_device_start(self, request_cnt: int) -> None:
         """Begin the device-eviction walk from this component's LRU cursor."""
         self._evict_device_request_cnt = request_cnt
         self._evict_device_cursor = self.tree_core.lru_lists[
             self.component_type
         ].get_lru_no_lock()
 
-    def evict_device_next_node(
+    def _evict_device_next_node(
         self,
         tracker: dict[ComponentType, int],
         device_frees: dict[ComponentType, list[torch.Tensor]],
-    ) -> Optional[UnifiedTreeNode]:
+    ) -> Optional[NodeId]:
         """Return the next device-leaf node for the driver to evict, or None.
         Internal nodes are tombstoned inline (no IO); the cursor is re-validated
         (reset to LRU head) if the previous node's eviction removed it."""
@@ -456,7 +457,7 @@ class SWAComponent(TreeComponent):
             assert x.component_data[ct].value is not None
             if x in self.tree_core.evictable_device_leaves:
                 self._evict_device_cursor = lru.get_prev_no_lock(x)
-                return x
+                return x.id
             x_next = lru.get_prev_no_lock(x)
             self.tree_core._evict_component_and_detach_lru(
                 x,
@@ -469,7 +470,7 @@ class SWAComponent(TreeComponent):
             self._evict_device_cursor = x_next
         return None
 
-    def evict_device_end(self) -> None:
+    def _evict_device_end(self) -> None:
         """Clear the device-eviction walk cursor state."""
         self._evict_device_cursor = None
 
