@@ -513,7 +513,7 @@ class TestUnifiedRadixCacheKVEvents(CustomTestCase):
         tree.writing_check(write_back=True)
 
     def _load_back_node(self, tree, node):
-        loaded = tree.load_back(node)
+        loaded = tree._load_back(node.id)
         self.assertTrue(loaded)
         producer_id = tree.ready_to_load_host_cache()
         self.assertNotEqual(producer_id, -1)
@@ -2923,7 +2923,7 @@ class UnifiedRadixCacheSuite:
                 self._backup_node(tree, node)
 
     def _load_back_node(self, tree, node):
-        loaded = tree.load_back(node)
+        loaded = tree._load_back(node.id)
         self.assertTrue(loaded)
         producer_id = tree.ready_to_load_host_cache()
         self.assertNotEqual(producer_id, -1)
@@ -3400,7 +3400,7 @@ class UnifiedRadixCacheSuite:
             m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
             anchor = tree.resolve_node_handle(m.best_match_node)
             if anchor is not tree.root_node and anchor.evicted:
-                if tree.load_back(anchor):
+                if tree._load_back(anchor.id):
                     self._finish_pending_loads(tree)
                     self._release_ongoing_load_back_locks(tree)
             tree.sanity_check()
@@ -4159,7 +4159,7 @@ class UnifiedRadixCacheSuite:
         )
 
         with mock.patch.object(tree, "evict", wraps=tree.evict) as evict_mock:
-            self.assertTrue(tree.load_back(leaf))
+            self.assertTrue(tree._load_back(leaf.id))
 
         # Full pre-eviction must not be triggered by SWA pool pressure.
         full_pre_evict_calls = [

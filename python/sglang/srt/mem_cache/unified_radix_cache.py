@@ -871,9 +871,9 @@ class UnifiedRadixCache(BasePrefixCache):
             for node in publish_nodes:
                 self.write_backup_storage(node)
 
-    def load_back(
+    def _load_back(
         self,
-        best_match_node: UnifiedTreeNode,
+        node_id: NodeId,
         mem_quota: Optional[int] = None,
         req=None,
     ) -> bool:
@@ -882,27 +882,15 @@ class UnifiedRadixCache(BasePrefixCache):
             return False
 
         start_time = time.perf_counter()
-        host_anchor_params = self.inc_host_lock_ref(best_match_node.id).to_dec_params()
-        # Build KV transfer
-        kv_xfer = self.components[BASE_COMPONENT_TYPE].build_hicache_transfers(
-            best_match_node, CacheTransferPhase.LOAD_BACK
-        )[0]
+        host_anchor_params = self.inc_host_lock_ref(node_id).to_dec_params()
 
-        # Lock path & pre-evict if device pool is insufficient
-        result = self.inc_lock_ref(best_match_node.id)
+        # Lock the path before building transfers (the aux build can evict).
+        result = self.inc_lock_ref(node_id)
         ancestor_lock_params = result.to_dec_params()
-        kv_tokens = len(kv_xfer.host_indices)
 
-        # Build aux transfers, keyed per component.
-        comp_xfers: dict[ComponentType, list] = {}
-        for comp in self.tree_core._components_tuple:
-            if comp.component_type == BASE_COMPONENT_TYPE:
-                continue
-            t = comp.build_hicache_transfers(
-                best_match_node, CacheTransferPhase.LOAD_BACK, req=req
-            )
-            if t:
-                comp_xfers[comp.component_type] = t
+        # Build the KV + per-component aux transfers.
+        kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
+        kv_tokens = len(kv_xfer.host_indices)
         sidecar_xfers = self._build_sidecar_transfers(
             CacheTransferPhase.LOAD_BACK, kv_xfer, comp_xfers
         )
@@ -913,8 +901,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if (kv_tokens < self.load_back_threshold and not comp_xfers) or (
             mem_quota is not None and kv_tokens > mem_quota + result.delta
         ):
-            self.dec_lock_ref(best_match_node.id, ancestor_lock_params)
-            self.dec_host_lock_ref(best_match_node.id, host_anchor_params)
+            self.dec_lock_ref(node_id, ancestor_lock_params)
+            self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
 
         if self.supports_swa():
@@ -925,8 +913,8 @@ class UnifiedRadixCache(BasePrefixCache):
             needed = kv_tokens - avail
             result = self.evict(EvictParams(num_tokens=needed))
             if result.num_tokens_evicted < needed:
-                self.dec_lock_ref(best_match_node.id, ancestor_lock_params)
-                self.dec_host_lock_ref(best_match_node.id, host_anchor_params)
+                self.dec_lock_ref(node_id, ancestor_lock_params)
+                self.dec_host_lock_ref(node_id, host_anchor_params)
                 return False
 
         # Load H→D
@@ -934,35 +922,21 @@ class UnifiedRadixCache(BasePrefixCache):
         aux_xfers.extend(sidecar_xfers)
         device_indices = self.cache_controller.load(
             host_indices=kv_xfer.host_indices,
-            node_id=best_match_node.id,
+            node_id=node_id,
             extra_pools=aux_xfers or None,
         )
 
-        self.dec_lock_ref(best_match_node.id, ancestor_lock_params)
+        self.dec_lock_ref(node_id, ancestor_lock_params)
         if device_indices is None:
-            self.dec_host_lock_ref(best_match_node.id, host_anchor_params)
+            self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
 
-        # Commit: each component gets only its own transfers
-        kv_xfer.device_indices = device_indices
-        self.components[BASE_COMPONENT_TYPE].commit_hicache_transfer(
-            best_match_node,
-            CacheTransferPhase.LOAD_BACK,
-            [kv_xfer],
-        )
-        for node in kv_xfer.nodes_to_load or ():
-            self.tree_core._record_store_event(node, medium=StorageMedium.GPU)
-        for ct, xfers in comp_xfers.items():
-            self.components[ct].commit_hicache_transfer(
-                best_match_node,
-                CacheTransferPhase.LOAD_BACK,
-                xfers,
-            )
+        # Commit the loaded KV back onto the node.
+        self.tree_core.commit_load_back(node_id, device_indices, kv_xfer, comp_xfers)
 
-        self.tree_core._update_evictable_leaf_sets(best_match_node)
-        self.ongoing_load_back[best_match_node.id] = _OngoingLoadBack(
-            best_match_node.id,
-            self.inc_lock_ref(best_match_node.id).to_dec_params(),
+        self.ongoing_load_back[node_id] = _OngoingLoadBack(
+            node_id,
+            self.inc_lock_ref(node_id).to_dec_params(),
             host_anchor_params,
         )
 
@@ -1646,7 +1620,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 and (req.swa_host_hit_length > 0 or req.mamba_host_hit_length > 0)
             )
         ):
-            if self.load_back(best_match_node, mem_quota, req=req):
+            if self._load_back(best_match_node_id, mem_quota, req=req):
                 new_indices = _collect_new_prefix_indices()
                 if new_indices.numel() == 0:
                     return (
