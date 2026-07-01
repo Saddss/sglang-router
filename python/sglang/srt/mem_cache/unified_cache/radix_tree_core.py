@@ -713,13 +713,14 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             self._update_evictable_leaf_sets(parent)
             cur = parent
 
-    def _evict_to_host(
+    def _backup_to_host(
         self,
         node: UnifiedTreeNode,
         tracker: dict[ComponentType, int],
         device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
-        """GPU→CPU demotion: release all device resources, node stays in tree."""
+        """Release a node's device KV once its host copy exists (asserted below);
+        node stays in the tree, now host-only. No device->host copy happens here."""
         assert not node.evicted and node.backuped
         trigger = self.components[BASE_COMPONENT_TYPE]
         self._evict_component_and_detach_lru(
@@ -737,6 +738,40 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             node, UnifiedLRUList.insert_mru, target=EvictLayer.HOST, skip_existing=True
         )
         self._update_evictable_leaf_sets(node.parent)
+
+    def _evict_device_leaf_and_check_should_backup(
+        self,
+        node: UnifiedTreeNode,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        is_write_back: bool,
+    ) -> bool:
+        """Evict one device leaf (demote if backuped, delete if write-through);
+        return True if an unbacked write-back node still needs a backup + demote."""
+        assert self._is_device_leaf(node), f"node {node.id} is not a D-leaf"
+        if not node.backuped:
+            if is_write_back:
+                return True
+            # Write-through: node has no backup, delete entirely.
+            self._record_remove_event(node, medium=StorageMedium.GPU)
+            for comp in self._components_tuple:
+                self._evict_component_and_detach_lru(
+                    node,
+                    comp,
+                    target=EvictLayer.ALL,
+                    tracker=tracker,
+                    device_frees=device_frees,
+                )
+            self.evictable_device_leaves.discard(node)
+            parent = node.parent
+            self._remove_leaf_from_parent(node)
+            self._update_evictable_leaf_sets(parent)
+            self._iteratively_delete_tombstone_leaf(
+                node, tracker, device_frees=device_frees
+            )
+            return False
+        self._backup_to_host(node, tracker, device_frees=device_frees)
+        return False
 
     def _evict_host_leaf(
         self,

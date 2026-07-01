@@ -7,7 +7,6 @@ import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
-    EvictParams,
     IncLockRefResult,
     InsertResult,
     MatchPrefixParams,
@@ -122,30 +121,6 @@ class FullComponent(TreeComponent):
 
     def eviction_priority(self, is_leaf: bool) -> int:
         return 0 if is_leaf else 2
-
-    def drive_eviction(
-        self,
-        params: EvictParams,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-    ) -> None:
-        request = params.num_tokens
-        heap = [
-            (self.cache.eviction_strategy.get_priority(n), n)
-            for n in self.cache.evictable_device_leaves
-        ]
-        heapq.heapify(heap)
-        ct = self.component_type
-        while tracker[ct] < request and heap:
-            _, x = heapq.heappop(heap)
-            if x not in self.cache.evictable_device_leaves:
-                continue
-            self.cache._evict_device_leaf(x, tracker, device_frees=device_frees)
-            if x.parent is not None and x.parent in self.cache.evictable_device_leaves:
-                heapq.heappush(
-                    heap,
-                    (self.cache.eviction_strategy.get_priority(x.parent), x.parent),
-                )
 
     def drive_host_eviction(
         self,

@@ -10,7 +10,6 @@ from numpy import float64
 
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
-    EvictParams,
     IncLockRefResult,
     InsertParams,
     InsertResult,
@@ -294,22 +293,6 @@ class TreeComponent(ABC):
           validators to pass).
         - Full evict internal: cascades to SWA + Mamba."""
         return 0
-
-    @abstractmethod
-    def drive_eviction(
-        self,
-        params: EvictParams,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-    ) -> None:
-        """Drive eviction from this component's LRU list.
-        Each component extracts its own request from params, walks its own
-        LRU, evicts, and calls cache._cascade_evict for priority cascade.
-        Updates the shared tracker with freed amounts for all components.
-        - Full: walks leaf LRU, evicts full then cascades entire leaf.
-        - Mamba: walks full LRU; tombstones internal nodes (with cascade
-          to equal-priority components like swa), cascades leaves to all."""
-        ...
 
     @abstractmethod
     def acquire_component_lock(

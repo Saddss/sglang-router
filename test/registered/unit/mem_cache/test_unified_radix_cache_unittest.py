@@ -153,11 +153,6 @@ class _FakeFullComponent(TreeComponent):
     ) -> tuple[int, int]:
         return 0, 0
 
-    def drive_eviction(
-        self, params: EvictParams, tracker: dict[ComponentType, int], device_frees
-    ):
-        return None
-
     def acquire_component_lock(self, node, result):
         return result
 
@@ -1608,7 +1603,7 @@ class UnifiedRadixCacheSuite:
             self.assertTrue(desc.backuped, "desc must be backuped before demote")
             tracker = {ct: 0 for ct in tree.tree_components}
             device_frees = defaultdict(list)
-            tree.tree_core._evict_to_host(desc, tracker, device_frees=device_frees)
+            tree.tree_core._backup_to_host(desc, tracker, device_frees=device_frees)
             tree._drain_device_frees(device_frees)
             self.assertTrue(desc.evicted, "desc should be D->H demoted")
             self.assertIsNone(desc.component_data[ComponentType.FULL].value)
@@ -2986,7 +2981,7 @@ class UnifiedRadixCacheSuite:
         self.assertIsNone(node.component_data[ct].host_value)
 
         with self.assertRaises(AssertionError):
-            tree.tree_core._evict_to_host(
+            tree.tree_core._backup_to_host(
                 node, {c: 0 for c in tree.tree_components}, defaultdict(list)
             )
 
@@ -3019,7 +3014,7 @@ class UnifiedRadixCacheSuite:
         self.assertFalse(node.evicted)
         tree.sanity_check()
 
-    def test_hicache_evict_to_host(self):
+    def test_hicache_backup_to_host(self):
         """Evicting a backed-up device leaf demotes it to host-only state."""
         if self._skip_unsupported_hicache_test():
             return
@@ -3362,7 +3357,7 @@ class UnifiedRadixCacheSuite:
 
         tree.sanity_check()
 
-    def test_hicache_evict_to_host_updates_aux_lru(self):
+    def test_hicache_backup_to_host_updates_aux_lru(self):
         """Aux components (MAMBA / SWA) move from device LRU to host LRU on D->H eviction."""
         aux_types = [
             ct

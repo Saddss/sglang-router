@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import logging
 import threading
 import time
@@ -380,6 +381,62 @@ class UnifiedRadixCache(BasePrefixCache):
         self._apply_cache_actions(result.cache_actions)
         return result
 
+    def _drive_full_eviction(
+        self,
+        request_cnt: int,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+    ) -> None:
+        heap = [
+            (self.eviction_strategy.get_priority(n), n)
+            for n in self.evictable_device_leaves
+        ]
+        heapq.heapify(heap)
+        ct = ComponentType.FULL
+        while tracker[ct] < request_cnt and heap:
+            _, x = heapq.heappop(heap)
+            if x not in self.evictable_device_leaves:
+                continue
+            self._evict_device_leaf(x, tracker, device_frees)
+            if x.parent is not None and x.parent in self.evictable_device_leaves:
+                heapq.heappush(
+                    heap,
+                    (self.eviction_strategy.get_priority(x.parent), x.parent),
+                )
+
+    def _drive_non_full_eviction(
+        self,
+        request_cnt: int,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        ct: ComponentType,
+    ) -> None:
+        lru = self.lru_lists[ct]
+        x = lru.get_lru_no_lock()
+        while tracker[ct] < request_cnt and x is not None and lru.in_list(x):
+            assert x.component_data[ct].value is not None
+            if x in self.evictable_device_leaves:
+                # D-leaf: atomic eviction of all components
+                x_next = lru.get_prev_no_lock(x)
+                self._evict_device_leaf(x, tracker, device_frees)
+                if not lru.in_list(x_next):
+                    x_next = lru.get_lru_no_lock()
+                x = x_next
+            else:
+                # Internal: tombstone this component + cascade
+                x_next = lru.get_prev_no_lock(x)
+                self.tree_core._evict_component_and_detach_lru(
+                    x,
+                    self.tree_core.components[ct],
+                    target=EvictLayer.DEVICE,
+                    tracker=tracker,
+                    device_frees=device_frees,
+                )
+                self.tree_core._cascade_evict(
+                    x, self.tree_core.components[ct], tracker, device_frees=device_frees
+                )
+                x = x_next
+
     def evict(self, params: EvictParams) -> EvictResult:
         if self.disable:
             return EvictResult()
@@ -387,10 +444,18 @@ class UnifiedRadixCache(BasePrefixCache):
         tracker = {ct: 0 for ct in self.tree_components}
         device_frees: dict[ComponentType, list[torch.Tensor]] = defaultdict(list)
 
+        request_by_type = {
+            ComponentType.FULL: params.num_tokens,
+            ComponentType.SWA: params.swa_num_tokens,
+            ComponentType.MAMBA: params.mamba_num,
+        }
         for component in self.tree_core._components_tuple:
-            component.drive_eviction(
-                params=params, tracker=tracker, device_frees=device_frees
-            )
+            ct = component.component_type
+            request_cnt = request_by_type[ct]
+            if ct == ComponentType.FULL:
+                self._drive_full_eviction(request_cnt, tracker, device_frees)
+            else:
+                self._drive_non_full_eviction(request_cnt, tracker, device_frees, ct)
 
         self._drain_device_frees(device_frees)
 
@@ -754,46 +819,20 @@ class UnifiedRadixCache(BasePrefixCache):
         tracker: dict[ComponentType, int],
         device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
-        """Evict a device leaf node, choosing the right strategy:
-
-        - backuped: demote to host via _evict_to_host (node stays in tree)
-        - not backuped + write_back: write_backup first, then demote
-        - not backuped + write_through: Cascade evict all components
-
-        All freed device tokens are accumulated into *tracker*.
-        """
-        assert self.tree_core._is_device_leaf(node), f"node {node.id} is not a D-leaf"
-        if not node.backuped:
-            if (
-                self.cache_controller is not None
-                and self.cache_controller.write_policy == "write_back"
-            ):
-                written = self.write_backup(node, write_back=True)
-                if written == 0:
-                    return
+        """Evict a device leaf: the tree does the pure eviction and, for an
+        unbacked write-back node, defers the backup IO back to us."""
+        is_write_back = (
+            self.cache_controller is not None
+            and self.cache_controller.write_policy == "write_back"
+        )
+        should_backup = self.tree_core._evict_device_leaf_and_check_should_backup(
+            node, tracker, device_frees, is_write_back
+        )
+        if should_backup:
+            # The tree deferred to us for the backup IO; demote on success.
+            if self.write_backup(node, write_back=True) > 0:
                 self.writing_check(write_back=True)
-                self.tree_core._evict_to_host(node, tracker, device_frees=device_frees)
-                return
-            else:
-                # Write-through: node has no backup, delete entirely.
-                self.tree_core._record_remove_event(node, medium=StorageMedium.GPU)
-                for comp in self.tree_core._components_tuple:
-                    self.tree_core._evict_component_and_detach_lru(
-                        node,
-                        comp,
-                        target=EvictLayer.ALL,
-                        tracker=tracker,
-                        device_frees=device_frees,
-                    )
-                self.evictable_device_leaves.discard(node)
-                parent = node.parent
-                self.tree_core._remove_leaf_from_parent(node)
-                self.tree_core._update_evictable_leaf_sets(parent)
-                self.tree_core._iteratively_delete_tombstone_leaf(
-                    node, tracker, device_frees=device_frees
-                )
-                return
-        self.tree_core._evict_to_host(node, tracker, device_frees=device_frees)
+                self.tree_core._backup_to_host(node, tracker, device_frees=device_frees)
 
     # ---- HiCache: Backup / LoadBack ----
 
