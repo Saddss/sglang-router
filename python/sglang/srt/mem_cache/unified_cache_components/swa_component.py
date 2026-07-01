@@ -445,14 +445,16 @@ class SWAComponent(TreeComponent):
             else:
                 # Internal: tombstone SWA + cascade
                 x_next = lru.get_prev_no_lock(x)
-                self.cache._evict_component_and_detach_lru(
+                self.cache.tree_core._evict_component_and_detach_lru(
                     x,
                     self,
                     target=EvictLayer.DEVICE,
                     tracker=tracker,
                     device_frees=device_frees,
                 )
-                self.cache._cascade_evict(x, self, tracker, device_frees=device_frees)
+                self.cache.tree_core._cascade_evict(
+                    x, self, tracker, device_frees=device_frees
+                )
                 x = x_next
 
     def acquire_component_lock(
@@ -589,7 +591,7 @@ class SWAComponent(TreeComponent):
                 self.cache.component_protected_size_[ct] -= key_len
                 self.cache.component_evictable_size_[ct] += key_len
                 if self.cache.tree_core._is_device_leaf(cur):
-                    self.cache._evict_component_and_detach_lru(
+                    self.cache.tree_core._evict_component_and_detach_lru(
                         cur, self, target=EvictLayer.DEVICE, device_frees=device_frees
                     )
 
@@ -885,17 +887,17 @@ class SWAComponent(TreeComponent):
             x_next = host_lru.get_prev_no_host_lock(x)
             cd = x.component_data[ct]
             if x in self.cache.evictable_host_leaves:
-                self.cache._evict_host_leaf(x, tracker, device_frees)
+                self.cache.tree_core._evict_host_leaf(x, tracker, device_frees)
             else:
                 assert cd.host_value is not None
-                self.cache._evict_component_and_detach_lru(
+                self.cache.tree_core._evict_component_and_detach_lru(
                     x,
                     self,
                     target=EvictLayer.HOST,
                     tracker=tracker,
                     device_frees=device_frees,
                 )
-                self.cache._cascade_evict(
+                self.cache.tree_core._cascade_evict(
                     x, self, tracker, device_frees=device_frees, target=EvictLayer.HOST
                 )
             x = x_next

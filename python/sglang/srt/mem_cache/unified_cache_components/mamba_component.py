@@ -223,14 +223,16 @@ class MambaComponent(TreeComponent):
             else:
                 # Internal: tombstone Mamba + cascade
                 x_next = lru.get_prev_no_lock(x)
-                self.cache._evict_component_and_detach_lru(
+                self.cache.tree_core._evict_component_and_detach_lru(
                     x,
                     self,
                     target=EvictLayer.DEVICE,
                     tracker=tracker,
                     device_frees=device_frees,
                 )
-                self.cache._cascade_evict(x, self, tracker, device_frees=device_frees)
+                self.cache.tree_core._cascade_evict(
+                    x, self, tracker, device_frees=device_frees
+                )
                 x = x_next
 
     def acquire_component_lock(
@@ -558,18 +560,18 @@ class MambaComponent(TreeComponent):
             cd = x.component_data[ct]
             if x in self.cache.evictable_host_leaves:
                 # Host leaf: atomic eviction (all components host + delete)
-                self.cache._evict_host_leaf(x, tracker, device_frees)
+                self.cache.tree_core._evict_host_leaf(x, tracker, device_frees)
             else:
                 # Internal: tombstone Mamba + cascade
                 assert cd.host_value is not None
-                self.cache._evict_component_and_detach_lru(
+                self.cache.tree_core._evict_component_and_detach_lru(
                     x,
                     self,
                     target=EvictLayer.HOST,
                     tracker=tracker,
                     device_frees=device_frees,
                 )
-                self.cache._cascade_evict(
+                self.cache.tree_core._cascade_evict(
                     x, self, tracker, device_frees=device_frees, target=EvictLayer.HOST
                 )
                 self.cache.tree_core._update_evictable_leaf_sets(x)

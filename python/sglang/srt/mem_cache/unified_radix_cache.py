@@ -736,160 +736,6 @@ class UnifiedRadixCache(BasePrefixCache):
         result.inserted_host_node = new_node.id
         return result
 
-    # ---- Evict Helpers ----
-
-    def _cascade_evict(
-        self,
-        node: UnifiedTreeNode,
-        trigger: TreeComponent,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-        target: EvictLayer = EvictLayer.DEVICE,
-    ):
-        """Cascade eviction from trigger to lower-or-equal priority components."""
-
-        is_leaf = False
-        if target == EvictLayer.DEVICE:
-            is_leaf = node in self.evictable_device_leaves
-        elif target == EvictLayer.HOST:
-            is_leaf = node in self.evictable_host_leaves
-
-        trigger_priority = trigger.eviction_priority(is_leaf)
-
-        for comp in self.tree_core._components_tuple:
-            if comp.eviction_priority(is_leaf) <= trigger_priority:
-                if comp is not trigger and comp.node_has_component_data(node, target):
-                    cd = node.component_data[comp.component_type]
-                    # A comp whose TRUE internal priority outranks the trigger
-                    # is only in this loop because leaf-collapse flattened
-                    # priorities; a lock on it is a legit pin and must be
-                    # spared. A lock on a strictly-lower-priority tier is a
-                    # real strand — fall through to the assert below.
-                    if comp.eviction_priority(
-                        is_leaf=False
-                    ) >= trigger.eviction_priority(is_leaf=False):
-                        if EvictLayer.DEVICE in target and cd.lock_ref != 0:
-                            continue
-                        if EvictLayer.HOST in target and cd.host_lock_ref != 0:
-                            continue
-                    if EvictLayer.DEVICE in target:
-                        assert cd.lock_ref == 0
-                    if EvictLayer.HOST in target:
-                        assert cd.host_lock_ref == 0
-                    self._evict_component_and_detach_lru(
-                        node,
-                        comp,
-                        target=target,
-                        tracker=tracker,
-                        device_frees=device_frees,
-                    )
-
-        # Now that all components (including SWA which depends on Full.value)
-        # have been freed, we can safely tombstone Full.value.
-        # This is deferred from evict_component because free_swa needs it.
-        if (
-            target is EvictLayer.DEVICE
-            and trigger.component_type == BASE_COMPONENT_TYPE
-        ):
-            node.component_data[trigger.component_type].value = None
-
-        self.tree_core._update_evictable_leaf_sets(node)
-
-    def _remove_leaf_from_parent(self, node: UnifiedTreeNode):
-        key = node.key.child_key(self.page_size)
-        v = node.parent.children.pop(key, None)
-        assert v == node
-        self.tree_core._unregister_node(node)
-
-    def _evict_component_and_detach_lru(
-        self,
-        node: UnifiedTreeNode,
-        comp: TreeComponent,
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-        target: EvictLayer = EvictLayer.DEVICE,
-        tracker: Optional[dict[ComponentType, int]] = None,
-    ) -> tuple[int, int]:
-        device_freed, host_freed = comp.evict_component(
-            node, target=target, device_frees=device_frees
-        )
-        if tracker is not None:
-            if EvictLayer.DEVICE in target:
-                tracker[comp.component_type] += device_freed
-            elif EvictLayer.HOST in target:
-                tracker[comp.component_type] += host_freed
-
-        # Detach from the appropriate LRU list(s)
-        ct = comp.component_type
-        for layer, lru_lists in (
-            (EvictLayer.DEVICE, self.lru_lists),
-            (EvictLayer.HOST, self.host_lru_lists),
-        ):
-            if layer in target:
-                lru = lru_lists[ct]
-                if lru.in_list(node):
-                    lru.remove_node(node)
-        return device_freed, host_freed
-
-    def _iteratively_delete_tombstone_leaf(
-        self,
-        deleted_node: UnifiedTreeNode,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-    ):
-        """Walk up from *deleted_node* and cascade-delete childless ancestors.
-
-        Only the Full (base) component decides whether a node survives:
-          - Full device present  → keep as D-leaf
-          - Full host present    → keep as H-leaf
-          - neither              → evict all remaining data, delete, continue up
-        """
-        ct = BASE_COMPONENT_TYPE
-        cur = deleted_node.parent
-        while cur != self.root_node and len(cur.children) == 0:
-            if any(
-                cd.lock_ref > 0 or cd.host_lock_ref > 0 for cd in cur.component_data
-            ):
-                break
-
-            has_device = cur.component_data[ct].value is not None
-            has_host = cur.component_data[ct].host_value is not None
-
-            if has_device:
-                self.tree_core._update_evictable_leaf_sets(cur)
-                break
-
-            # Full device absent — clean up orphaned aux device data.
-            for comp in self.components.values():
-                if comp.node_has_component_data(cur):
-                    self._evict_component_and_detach_lru(
-                        cur,
-                        comp,
-                        target=EvictLayer.DEVICE,
-                        tracker=tracker,
-                        device_frees=device_frees,
-                    )
-
-            if has_host:
-                self.tree_core._update_evictable_leaf_sets(cur)
-                break
-
-            # Full absent on both layers — evict remaining host data, delete.
-            for comp in self.components.values():
-                if comp.node_has_component_data(cur, target=EvictLayer.HOST):
-                    self._evict_component_and_detach_lru(
-                        cur,
-                        comp,
-                        target=EvictLayer.HOST,
-                        tracker=tracker,
-                        device_frees=device_frees,
-                    )
-
-            self.evictable_host_leaves.discard(cur)
-            self._remove_leaf_from_parent(cur)
-            parent = cur.parent
-            self.tree_core._update_evictable_leaf_sets(parent)
-            cur = parent
-
     def evict_host(
         self, num_tokens: int, component_type: ComponentType = BASE_COMPONENT_TYPE
     ) -> int:
@@ -901,31 +747,6 @@ class UnifiedRadixCache(BasePrefixCache):
             comp.drive_host_eviction(num_tokens, tracker, device_frees)
         self._drain_device_frees(device_frees)
         return tracker[component_type]
-
-    def _evict_to_host(
-        self,
-        node: UnifiedTreeNode,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-    ) -> None:
-        """GPU→CPU demotion: release all device resources, node stays in tree."""
-        assert not node.evicted and node.backuped
-        trigger = self.components[BASE_COMPONENT_TYPE]
-        self._evict_component_and_detach_lru(
-            node,
-            trigger,
-            target=EvictLayer.DEVICE,
-            tracker=tracker,
-            device_frees=device_frees,
-        )
-        self._cascade_evict(node, trigger, tracker, device_frees=device_frees)
-        self.tree_core._record_remove_event(node, medium=StorageMedium.GPU)
-
-        # after device eviction, insert aux components into host LRU.
-        self.tree_core._for_each_component_lru(
-            node, UnifiedLRUList.insert_mru, target=EvictLayer.HOST, skip_existing=True
-        )
-        self.tree_core._update_evictable_leaf_sets(node.parent)
 
     def _evict_device_leaf(
         self,
@@ -951,13 +772,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 if written == 0:
                     return
                 self.writing_check(write_back=True)
-                self._evict_to_host(node, tracker, device_frees=device_frees)
+                self.tree_core._evict_to_host(node, tracker, device_frees=device_frees)
                 return
             else:
                 # Write-through: node has no backup, delete entirely.
                 self.tree_core._record_remove_event(node, medium=StorageMedium.GPU)
                 for comp in self.tree_core._components_tuple:
-                    self._evict_component_and_detach_lru(
+                    self.tree_core._evict_component_and_detach_lru(
                         node,
                         comp,
                         target=EvictLayer.ALL,
@@ -966,38 +787,13 @@ class UnifiedRadixCache(BasePrefixCache):
                     )
                 self.evictable_device_leaves.discard(node)
                 parent = node.parent
-                self._remove_leaf_from_parent(node)
+                self.tree_core._remove_leaf_from_parent(node)
                 self.tree_core._update_evictable_leaf_sets(parent)
-                self._iteratively_delete_tombstone_leaf(
+                self.tree_core._iteratively_delete_tombstone_leaf(
                     node, tracker, device_frees=device_frees
                 )
                 return
-        self._evict_to_host(node, tracker, device_frees=device_frees)
-
-    def _evict_host_leaf(
-        self,
-        node: UnifiedTreeNode,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-    ) -> None:
-        """Atomically evict all components on a host leaf.
-
-        All freed tokens are accumulated into *tracker*."""
-        assert self.tree_core._is_host_leaf(node), f"node {node.id} is not an H-leaf"
-
-        self.tree_core._record_remove_event(node, medium=StorageMedium.CPU)
-        for comp in self.tree_core._components_tuple:
-            _, hf = self._evict_component_and_detach_lru(
-                node,
-                comp,
-                target=EvictLayer.ALL,
-                tracker=None,
-                device_frees=device_frees,
-            )
-            tracker[comp.component_type] += hf
-        self.evictable_host_leaves.discard(node)
-        self._remove_leaf_from_parent(node)
-        self._iteratively_delete_tombstone_leaf(node, tracker, device_frees)
+        self.tree_core._evict_to_host(node, tracker, device_frees=device_frees)
 
     # ---- HiCache: Backup / LoadBack ----
 

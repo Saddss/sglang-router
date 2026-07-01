@@ -164,7 +164,7 @@ class FullComponent(TreeComponent):
             _, x = heapq.heappop(heap)
             if x not in self.cache.evictable_host_leaves:
                 continue
-            self.cache._evict_host_leaf(x, tracker, device_frees)
+            self.cache.tree_core._evict_host_leaf(x, tracker, device_frees)
             if x.parent is not None and x.parent in self.cache.evictable_host_leaves:
                 heapq.heappush(
                     heap,
