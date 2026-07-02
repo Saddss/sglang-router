@@ -650,7 +650,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # Still poll if any receiver was aborted, otherwise it stays stuck.
         if all(decode_req.waiting_for_input for decode_req in self.queue) and not any(
-            decode_req.kv_receiver.conclude_state == KVPoll.Failed
+            decode_req.kv_receiver is not None
+            and decode_req.kv_receiver.conclude_state == KVPoll.Failed
             for decode_req in self.queue
         ):
             return
@@ -661,6 +662,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         for i, (decode_req, poll) in enumerate(zip(self.queue, polls)):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
+                continue
+            if decode_req.kv_receiver is None:
                 continue
 
             if poll == KVPoll.Bootstrapping:
@@ -832,7 +835,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     [decode_req.req],
                     decode_req.req.return_logprob,
                 )
-                decode_req.kv_receiver.clear()
+                if decode_req.kv_receiver is not None:
+                    decode_req.kv_receiver.clear()
                 decode_req.kv_receiver = None
                 failed_reqs.append(decode_req)
                 indices_to_remove.add(i)
@@ -1696,6 +1700,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         indices_to_remove = set()
         for i, (decode_req, poll) in enumerate(zip(self.queue, polls)):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
+                continue
+            if decode_req.kv_receiver is None:
                 continue
 
             hicache_restore_status = decode_req.hicache_restore_status
