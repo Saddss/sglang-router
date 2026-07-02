@@ -3788,6 +3788,10 @@ class UnifiedRadixCacheSuite:
         )
         self._apply_match_to_req(req, match)
 
+        # Simulate a request without its own mamba slot so load-back allocates one
+        # (that allocation is what a called-off load-back must free + not publish).
+        req.mamba_pool_idx = None
+        avail_before = req_to_token_pool.mamba_allocator.available_size()
         new_indices, new_node = tree.init_load_back(
             InitLoadBackParams(
                 best_match_node=req.best_match_node,
@@ -3804,6 +3808,97 @@ class UnifiedRadixCacheSuite:
         )
         self.assertIsNone(leaf.component_data[ComponentType.FULL].value)
         self.assertIsNone(leaf.component_data[ComponentType.MAMBA].value)
+        # A failed load-back must roll back the pre-allocated mamba slot.
+        self.assertIsNone(req.mamba_pool_idx)
+        self.assertEqual(
+            req_to_token_pool.mamba_allocator.available_size(), avail_before
+        )
+
+    def test_scheduler_hicache_load_back_rolls_back_mamba_on_load_failure(self):
+        if not self.cfg.has_mamba or self.cfg.has_swa or self.cfg.page_size != 1:
+            self.skipTest("requires page_size=1 Full+Mamba")
+        tree, allocator, req_to_token_pool = self._build_hicache_fixture()
+        chain = self._build_chain_pages(tree, allocator, req_to_token_pool, 3)
+        if len(chain) < 3:
+            self.skipTest("chain too short")
+        leaf = chain[-1]
+        tokens = self._match_tokens_for_chain(chain)
+
+        self._backup_node(tree, leaf)
+        tree.evict(EvictParams(num_tokens=len(leaf.key)))
+
+        req = self._make_req(req_to_token_pool)
+        match = tree.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", tokens)), req=req)
+        )
+        self._apply_match_to_req(req, match)
+
+        # Simulate a request without its own mamba slot so load-back allocates one.
+        req.mamba_pool_idx = None
+        avail_before = req_to_token_pool.mamba_allocator.available_size()
+        # H->D load fails after the mamba slot is pre-allocated -> must free it.
+        with mock.patch.object(tree.cache_controller, "load", return_value=None):
+            new_indices, _ = tree.init_load_back(
+                InitLoadBackParams(
+                    best_match_node=req.best_match_node,
+                    host_hit_length=req.host_hit_length,
+                    req=req,
+                    mem_quota=None,
+                )
+            )
+
+        self.assertEqual(len(new_indices), 0)
+        self.assertIsNone(req.mamba_pool_idx)
+        self.assertEqual(
+            req_to_token_pool.mamba_allocator.available_size(), avail_before
+        )
+
+    def test_scheduler_hicache_load_back_rolls_back_mamba_on_capacity_failure(self):
+        if not self.cfg.has_mamba or self.cfg.has_swa or self.cfg.page_size != 1:
+            self.skipTest("requires page_size=1 Full+Mamba")
+        tree, allocator, req_to_token_pool = self._build_hicache_fixture()
+        chain = self._build_chain_pages(tree, allocator, req_to_token_pool, 3)
+        if len(chain) < 3:
+            self.skipTest("chain too short")
+        leaf = chain[-1]
+        tokens = self._match_tokens_for_chain(chain)
+
+        self._backup_node(tree, leaf)
+        tree.evict(EvictParams(num_tokens=len(leaf.key)))
+
+        req = self._make_req(req_to_token_pool)
+        match = tree.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", tokens)), req=req)
+        )
+        self._apply_match_to_req(req, match)
+
+        # Simulate a request without its own mamba slot so load-back allocates one.
+        req.mamba_pool_idx = None
+        avail_before = req_to_token_pool.mamba_allocator.available_size()
+        # No device room and eviction frees nothing -> load-back bails after the
+        # mamba pre-alloc, which must still be freed.
+        with (
+            mock.patch.object(
+                tree.token_to_kv_pool_allocator, "available_size", return_value=0
+            ),
+            mock.patch.object(
+                tree, "evict", return_value=mock.Mock(num_tokens_evicted=0)
+            ),
+        ):
+            new_indices, _ = tree.init_load_back(
+                InitLoadBackParams(
+                    best_match_node=req.best_match_node,
+                    host_hit_length=req.host_hit_length,
+                    req=req,
+                    mem_quota=None,
+                )
+            )
+
+        self.assertEqual(len(new_indices), 0)
+        self.assertIsNone(req.mamba_pool_idx)
+        self.assertEqual(
+            req_to_token_pool.mamba_allocator.available_size(), avail_before
+        )
 
     def test_hicache_swa_load_back_min_suffix(self):
         """LOAD_BACK collects only the suffix nodes needed to cover sliding_window_size."""

@@ -914,10 +914,13 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.inc_lock_ref(node_id)
         ancestor_lock_params = result.to_dec_params()
 
-        # Pre-allocate the CoW device mamba slot if needed.
+        # Allocate the CoW device mamba slot if load-back needs it; defer attaching
+        # it to the request until the load-back succeeds.
+        mamba_pool_idx = req.mamba_pool_idx if req is not None else None
+        allocated_mamba_slot = None
         if (
             req is not None
-            and req.mamba_pool_idx is None
+            and mamba_pool_idx is None
             and self.supports_mamba()
             and self.tree_core.load_back_mamba_needs_slot(node_id)
         ):
@@ -926,11 +929,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.evict(EvictParams(num_tokens=0, mamba_num=1))
                 dst = self.req_to_token_pool.mamba_allocator.alloc(1)
                 assert dst is not None, "Cannot alloc mamba for load_back"
-            req.mamba_pool_idx = dst[0]
+            allocated_mamba_slot = dst
+            mamba_pool_idx = dst[0]
+
+        def free_unused_mamba_slot():
+            # A called-off load-back returns the slot it allocated; it was never
+            # published to req, so nothing downstream can reference it.
+            if allocated_mamba_slot is not None:
+                self.req_to_token_pool.mamba_allocator.free(allocated_mamba_slot)
 
         # Build the KV + per-component aux transfers.
         kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(
-            node_id, mamba_pool_idx=req.mamba_pool_idx if req is not None else None
+            node_id, mamba_pool_idx=mamba_pool_idx
         )
         kv_tokens = len(kv_xfer.host_indices)
         sidecar_xfers = self._build_sidecar_transfers(
@@ -943,6 +953,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if (kv_tokens < self.load_back_threshold and not comp_xfers) or (
             mem_quota is not None and kv_tokens > mem_quota + result.delta
         ):
+            free_unused_mamba_slot()
             self.dec_lock_ref(node_id, ancestor_lock_params)
             self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
@@ -955,6 +966,7 @@ class UnifiedRadixCache(BasePrefixCache):
             needed = kv_tokens - avail
             result = self.evict(EvictParams(num_tokens=needed))
             if result.num_tokens_evicted < needed:
+                free_unused_mamba_slot()
                 self.dec_lock_ref(node_id, ancestor_lock_params)
                 self.dec_host_lock_ref(node_id, host_anchor_params)
                 return False
@@ -970,6 +982,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.dec_lock_ref(node_id, ancestor_lock_params)
         if device_indices is None:
+            free_unused_mamba_slot()
             self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
 
@@ -979,6 +992,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 node_id, device_indices, kv_xfer, comp_xfers
             )
         )
+        # Load-back committed: publish the slot onto the request now it is in use.
+        if allocated_mamba_slot is not None:
+            req.mamba_pool_idx = allocated_mamba_slot[0]
 
         self.ongoing_load_back[node_id] = _OngoingLoadBack(
             node_id,
