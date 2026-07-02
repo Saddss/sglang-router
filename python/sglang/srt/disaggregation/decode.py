@@ -1014,18 +1014,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     .numpy()
                 ]
 
-            def _swa_payload():
+            def _state_pool(source: str):
+                if source == "draft" and self.draft_token_to_kv_pool is not None:
+                    return self.draft_token_to_kv_pool
+                return self.token_to_kv_pool
+
+            def _swa_payload(source: str = "target"):
                 window_size = self.scheduler.sliding_window_size
                 window_start = max(0, seq_len - window_size)
                 window_start = page_align_floor(window_start, page_size)
                 window_kv_indices_full = self.req_to_token_pool.req_to_token[
                     decode_req.req.req_pool_idx, window_start:seq_len
                 ]
-                window_kv_indices_swa = (
-                    self.token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
-                        window_kv_indices_full
+                if source == "draft" and self.draft_token_to_kv_pool is not None:
+                    window_kv_indices_swa = (
+                        self.draft_token_to_kv_pool.translate_loc_from_full_to_swa(
+                            window_kv_indices_full
+                        )
                     )
-                )
+                else:
+                    window_kv_indices_swa = (
+                        self.token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
+                            window_kv_indices_full
+                        )
+                    )
                 return kv_to_page_indices(
                     window_kv_indices_swa.cpu().numpy(), page_size
                 )
@@ -1040,20 +1052,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     kv_indices_full.cpu().numpy(), device_page_size
                 )
 
-            def _swa_ring_payload():
+            def _swa_ring_payload(source: str = "target"):
                 # Mirror of prefill _swa_ring_payload using this side's req_pool_idx.
                 # Same window positions and order -> positional match with prefill.
-                ring_stride = self.token_to_kv_pool.unified_swa_ring_size
-                window_size = self.token_to_kv_pool.unified_swa_window
+                _pool = _state_pool(source)
+                ring_stride = _pool.unified_swa_ring_size
+                window_size = _pool.unified_swa_window
                 window_start = max(0, seq_len - window_size)
                 positions = np.arange(window_start, seq_len, dtype=np.int64)
                 state_slot = int(decode_req.req.req_pool_idx)
                 ring_rows = state_slot * ring_stride + (positions % ring_stride)
                 return ring_rows.astype(np.int32)
 
-            def _c128_state_payload():
+            def _c128_state_payload(source: str = "target"):
+                _pool = _state_pool(source)
                 online = is_dsv4_c128_online_enabled()
-                ring_size = 1 if online else self.token_to_kv_pool.get_ring_size(128)
+                ring_size = 1 if online else _pool.get_ring_size(128)
                 return get_dsv4_c128_state_indices(
                     int(decode_req.req.req_pool_idx),
                     seq_len,
@@ -1062,18 +1076,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
 
             state_types = self.kv_manager.kv_args.state_types
+            state_sources = getattr(
+                self.kv_manager.kv_args,
+                "state_index_sources",
+                ["target"] * len(state_types),
+            )
             state_indices: Optional[List] = []
             if StateType.C128_STATE in state_types:
-                clear_c128_state = getattr(
-                    self.token_to_kv_pool, "clear_c128_req_state", None
-                )
-                if clear_c128_state is not None:
-                    clear_c128_state(int(decode_req.req.req_pool_idx))
-            for st in state_types:
+                for source in set(state_sources):
+                    clear_c128_state = getattr(
+                        _state_pool(source), "clear_c128_req_state", None
+                    )
+                    if clear_c128_state is not None:
+                        clear_c128_state(int(decode_req.req.req_pool_idx))
+            for i, st in enumerate(state_types):
+                source = state_sources[i] if i < len(state_sources) else "target"
                 if st == StateType.MAMBA:
                     state_indices.append(_mamba_payload())
                 elif st == StateType.SWA:
-                    state_indices.append(_swa_payload())
+                    state_indices.append(_swa_payload(source))
                 elif st == StateType.DSA:
                     state_indices.append(_dsa_payload())
                 elif st == StateType.MINIMAX_INDEX_K:
@@ -1081,9 +1102,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     # page_size, so reuse the full-seq page-ids.
                     state_indices.append(_dsa_payload())
                 elif st == StateType.SWA_RING:
-                    state_indices.append(_swa_ring_payload())
+                    state_indices.append(_swa_ring_payload(source))
                 elif st == StateType.C128_STATE:
-                    state_indices.append(_c128_state_payload())
+                    state_indices.append(_c128_state_payload(source))
                 else:
                     state_indices.append(None)
 
