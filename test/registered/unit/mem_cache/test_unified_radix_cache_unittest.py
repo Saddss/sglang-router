@@ -47,6 +47,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceKV,
+    FreeComponentHostKV,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
     SwaRemapping,
@@ -4851,6 +4852,38 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
             cache, FreeComponentDeviceKV([indices], ComponentType.MAMBA)
         )
         cache.req_to_token_pool.mamba_allocator.free.assert_called_once_with(indices)
+
+    def test_apply_cache_action_routes_free_component_host_kv(self):
+        cache = mock.MagicMock()
+        action = FreeComponentHostKV([torch.tensor([4, 5])], ComponentType.SWA)
+        UnifiedRadixCache._apply_cache_action(cache, action)
+        cache._apply_free_component_host_kv.assert_called_once_with(action)
+
+    def test_apply_free_component_host_kv_swa(self):
+        cache = mock.MagicMock()
+        first, second = torch.tensor([4, 5]), torch.tensor([6])
+        empty = torch.empty((0,), dtype=torch.int64)
+        UnifiedRadixCache._apply_free_component_host_kv(
+            cache, FreeComponentHostKV([first, empty, second], ComponentType.SWA)
+        )
+        calls = cache.cache_controller.append_host_mem_release.call_args_list
+        # empty page skipped; each non-empty page released under the SWA pool
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].kwargs["extra_pools"][0].name, PoolName.SWA)
+        self.assertIs(calls[0].kwargs["extra_pools"][0].host_indices, first)
+        self.assertEqual(calls[1].kwargs["extra_pools"][0].name, PoolName.SWA)
+        self.assertIs(calls[1].kwargs["extra_pools"][0].host_indices, second)
+
+    def test_apply_free_component_host_kv_mamba(self):
+        cache = mock.MagicMock()
+        indices = torch.tensor([4, 5])
+        UnifiedRadixCache._apply_free_component_host_kv(
+            cache, FreeComponentHostKV([indices], ComponentType.MAMBA)
+        )
+        calls = cache.cache_controller.append_host_mem_release.call_args_list
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].kwargs["extra_pools"][0].name, PoolName.MAMBA)
+        self.assertIs(calls[0].kwargs["extra_pools"][0].host_indices, indices)
 
     def test_apply_cache_action_unknown_type_raises(self):
         cache = mock.MagicMock()
