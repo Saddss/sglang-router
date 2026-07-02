@@ -801,7 +801,7 @@ class FusedMoE(torch.nn.Module):
                         param.data = param.data.transpose(1, 2).contiguous()
                 if weight_name.endswith(".experts.w13_weight"):
                     if param.data.shape[2] != loaded_weight.shape[1]:
-                        param.data = param.data.transpose(1, 2).contiguous(
+                        param.data = param.data.transpose(1, 2).contiguous()
             method.maybe_restore_flashinfer_trtllm_bf16_weight_shape_for_load(
                 layer=self,
                 param=param,
