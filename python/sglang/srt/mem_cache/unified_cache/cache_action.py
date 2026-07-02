@@ -41,6 +41,13 @@ class FreeComponentDeviceKV(NamedTuple):
     component_type: ComponentType
 
 
+class FreeComponentHostKV(NamedTuple):
+    """Free the given ``component_type``'s host KV pages."""
+
+    host_indices: list[torch.Tensor]
+    component_type: ComponentType
+
+
 class BackupKVSpec(NamedTuple):
     """One node's device->host backup transfer spec."""
 
@@ -67,6 +74,7 @@ CacheAction = (
     ReplaceWriteThroughOnNodeSplit
     | FreeDeviceKV
     | FreeComponentDeviceKV
+    | FreeComponentHostKV
     | BackupKV
     | SwaRemapping
 )

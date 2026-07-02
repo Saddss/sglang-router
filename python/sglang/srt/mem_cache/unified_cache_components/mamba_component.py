@@ -19,6 +19,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
 )
+from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentHostKV
 from sglang.srt.mem_cache.unified_cache_components.tree_component import (
     CacheTransferPhase,
     ComponentType,
@@ -488,8 +489,8 @@ class MambaComponent(TreeComponent):
                 or not loaded
                 or target_node.component_data[ct].host_value is not None
             ):
-                self.cache.cache_controller.append_host_mem_release(
-                    extra_pools=[transfer]
+                cache_actions.append(
+                    FreeComponentHostKV([host_indices], ComponentType.MAMBA)
                 )
                 if insert_result is not None:
                     insert_result.mamba_exist = True

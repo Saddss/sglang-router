@@ -19,7 +19,10 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
 )
-from sglang.srt.mem_cache.unified_cache.cache_action import SwaRemapping
+from sglang.srt.mem_cache.unified_cache.cache_action import (
+    FreeComponentHostKV,
+    SwaRemapping,
+)
 from sglang.srt.mem_cache.unified_cache_components.tree_component import (
     BASE_COMPONENT_TYPE,
     CacheTransferPhase,
@@ -790,16 +793,17 @@ class SWAComponent(TreeComponent):
             self._commit_prefetch(
                 node,
                 transfers,
+                cache_actions=cache_actions,
                 insert_result=insert_result,
                 pool_storage_result=pool_storage_result,
             )
             return
 
-    def _release_swa_host(self, host_indices: torch.Tensor) -> None:
+    def _release_swa_host(
+        self, host_indices: torch.Tensor, cache_actions: list[CacheAction]
+    ) -> None:
         if host_indices is not None and host_indices.numel() > 0:
-            self.cache.cache_controller.append_host_mem_release(
-                extra_pools=[PoolTransfer(name=PoolName.SWA, host_indices=host_indices)]
-            )
+            cache_actions.append(FreeComponentHostKV([host_indices], ComponentType.SWA))
 
     def _attach_swa_host_value(
         self, node: UnifiedTreeNode, host_indices: torch.Tensor
@@ -820,6 +824,7 @@ class SWAComponent(TreeComponent):
         anchor,
         transfers: list[PoolTransfer],
         *,
+        cache_actions: list[CacheAction],
         insert_result: Optional[InsertResult] = None,
         pool_storage_result: Optional[PoolTransferResult] = None,
     ) -> None:
@@ -855,7 +860,7 @@ class SWAComponent(TreeComponent):
             or window_require_pages == 0
             or loaded_pages < window_require_pages
         ):
-            self._release_swa_host(host_indices)
+            self._release_swa_host(host_indices, cache_actions)
             return
 
         # Buffer covers token range [loaded_start, total_len).
@@ -879,18 +884,18 @@ class SWAComponent(TreeComponent):
                         cur.key, cur, fill_start - node_start
                     )
                     if action is not None:
-                        insert_result.cache_actions.append(action)
+                        cache_actions.append(action)
                 self._attach_swa_host_value(cur, slice_)
             else:
                 # Already has SWA (or empty overlap): drop this slice.
-                self._release_swa_host(slice_)
+                self._release_swa_host(slice_, cache_actions)
 
             pos = node_start
             cur = cur.parent
 
         # Buffer prefix that fell outside the anchor→leaf path.
         if pos > loaded_start:
-            self._release_swa_host(host_indices[: pos - loaded_start])
+            self._release_swa_host(host_indices[: pos - loaded_start], cache_actions)
 
     def drive_host_eviction(
         self,

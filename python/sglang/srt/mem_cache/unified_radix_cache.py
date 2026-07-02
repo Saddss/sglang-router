@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKVSpec,
     CacheAction,
     FreeComponentDeviceKV,
+    FreeComponentHostKV,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
     SwaRemapping,
@@ -677,6 +678,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.token_to_kv_pool_allocator.free(indices)
         elif isinstance(action, FreeComponentDeviceKV):
             self._apply_free_component_device_kv(action)
+        elif isinstance(action, FreeComponentHostKV):
+            self._apply_free_component_host_kv(action)
         elif isinstance(action, BackupKV):
             self._execute_and_commit_kv_backup(action)
         elif isinstance(action, SwaRemapping):
@@ -702,6 +705,23 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.req_to_token_pool.mamba_allocator.free(indices)
             else:
                 raise AssertionError(f"unhandled FreeComponentDeviceKV tier: {ct}")
+
+    def _apply_free_component_host_kv(self, action: FreeComponentHostKV) -> None:
+        # Queue a single component's host pages for release.
+        ct = action.component_type
+        if ct is ComponentType.SWA:
+            pool_name = PoolName.SWA
+        elif ct is ComponentType.MAMBA:
+            pool_name = PoolName.MAMBA
+        else:
+            raise AssertionError(f"unhandled FreeComponentHostKV tier: {ct}")
+        for host_indices in action.host_indices:
+            if host_indices is not None and host_indices.numel() > 0:
+                self.cache_controller.append_host_mem_release(
+                    extra_pools=[
+                        PoolTransfer(name=pool_name, host_indices=host_indices)
+                    ]
+                )
 
     def _drain_device_frees(
         self, device_frees: dict[ComponentType, list[torch.Tensor]]
