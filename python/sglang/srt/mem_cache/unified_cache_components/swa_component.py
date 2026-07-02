@@ -706,7 +706,7 @@ class SWAComponent(TreeComponent):
                     name=PoolName.SWA,
                     host_indices=torch.cat(backed_up),
                     device_indices=None,
-                    nodes_to_load=nodes,
+                    nodes_to_load=[n.id for n in nodes],
                 )
             ]
 
@@ -778,7 +778,8 @@ class SWAComponent(TreeComponent):
             full_chunks: list[torch.Tensor] = []
             swa_chunks: list[torch.Tensor] = []
             offset = 0
-            for n in xfer.nodes_to_load or []:
+            for nid in xfer.nodes_to_load or []:
+                n = self.tree_core.node_by_id(nid)
                 cd_n = n.component_data[ct]
                 cd_full_n = n.component_data[BASE_COMPONENT_TYPE]
                 n_tokens = len(cd_n.host_value)

@@ -313,7 +313,7 @@ class FullComponent(TreeComponent):
                         else torch.empty((0,), dtype=torch.int64, device="cpu")
                     ),
                     device_indices=None,
-                    nodes_to_load=nodes,
+                    nodes_to_load=[n.id for n in nodes],
                 )
             ]
 
@@ -343,7 +343,8 @@ class FullComponent(TreeComponent):
             xfer = transfers[0]
             device_indices = xfer.device_indices
             offset = 0
-            for n in xfer.nodes_to_load or []:
+            for nid in xfer.nodes_to_load or []:
+                n = self.tree_core.node_by_id(nid)
                 cd = n.component_data[ct]
                 n_len = len(cd.host_value)
                 cd.value = device_indices[offset : offset + n_len].clone()

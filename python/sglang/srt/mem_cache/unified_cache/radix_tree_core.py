@@ -924,7 +924,8 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             [kv_xfer],
             cache_actions=cache_actions,
         )
-        for loaded in kv_xfer.nodes_to_load or ():
+        for nid in kv_xfer.nodes_to_load or ():
+            loaded = self.node_by_id(nid)
             self._record_store_event(loaded, medium=StorageMedium.GPU)
         for ct, xfers in comp_xfers.items():
             self.components[ct].commit_hicache_transfer(

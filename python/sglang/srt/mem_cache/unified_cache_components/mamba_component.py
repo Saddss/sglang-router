@@ -388,7 +388,7 @@ class MambaComponent(TreeComponent):
                     PoolTransfer(
                         name=PoolName.MAMBA,
                         host_indices=cd.host_value,
-                        nodes_to_load=[node],
+                        nodes_to_load=[node.id],
                     )
                 )
 

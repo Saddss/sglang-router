@@ -3801,7 +3801,7 @@ class UnifiedRadixCacheSuite:
         # host_indices must cover exactly the expected suffix tokens (>= sw).
         self.assertEqual(int(xfer.host_indices.numel()), expected_pages * ps)
         self.assertGreaterEqual(int(xfer.host_indices.numel()), sw)
-        self.assertEqual(xfer.nodes_to_load, chain[-expected_pages:])
+        self.assertEqual(xfer.nodes_to_load, [n.id for n in chain[-expected_pages:]])
 
     def test_hicache_swa_host_independent_of_full(self):
         """FULL host and SWA host are physically independent.
@@ -3939,7 +3939,7 @@ class UnifiedRadixCacheSuite:
         )
         self.assertIsNotNone(transfers)
         xfer = transfers[0]
-        self.assertEqual(xfer.nodes_to_load, loaded_nodes)
+        self.assertEqual(xfer.nodes_to_load, [n.id for n in loaded_nodes])
 
         # Allocate SWA device slots from the inner allocator (mirrors how
         # _resolve_pool_transfers_allocation routes via device_alloc_fn ->
@@ -4072,7 +4072,7 @@ class UnifiedRadixCacheSuite:
         self.assertEqual(len(transfers), 1)
         xfer = transfers[0]
         self.assertEqual(xfer.name, PoolName.SWA)
-        self.assertEqual(xfer.nodes_to_load, [y])
+        self.assertEqual(xfer.nodes_to_load, [y.id])
         self.assertEqual(int(xfer.host_indices.numel()), ps)
 
         with self.assertRaises(AssertionError):
