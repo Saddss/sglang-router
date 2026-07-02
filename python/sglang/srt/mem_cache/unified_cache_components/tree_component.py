@@ -433,6 +433,7 @@ class TreeComponent(ABC):
         phase: CacheTransferPhase,
         *,
         mamba_pool_idx: Optional[torch.Tensor] = None,
+        host_indices: Optional[torch.Tensor] = None,
         token_ids: Optional[Sequence[int]] = None,
         prefetch_tokens: int = 0,
         last_hash: Optional[str] = None,

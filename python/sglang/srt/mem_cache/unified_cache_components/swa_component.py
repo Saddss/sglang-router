@@ -654,6 +654,7 @@ class SWAComponent(TreeComponent):
         phase: CacheTransferPhase,
         *,
         mamba_pool_idx: Optional[torch.Tensor] = None,
+        host_indices: Optional[torch.Tensor] = None,
         token_ids: Optional[Sequence[int]] = None,
         prefetch_tokens: int = 0,
         last_hash: Optional[str] = None,
@@ -727,19 +728,9 @@ class SWAComponent(TreeComponent):
             ]
 
         if phase == CacheTransferPhase.PREFETCH:
-            # Require a full sliding window.
-            sw_pages = (
-                self.sliding_window_size + self.tree_core.page_size - 1
-            ) // self.tree_core.page_size
-            if sw_pages == 0 or prefetch_tokens // self.tree_core.page_size < sw_pages:
-                return None
-            num_tokens = sw_pages * self.tree_core.page_size
-            host_indices = self._swa_kv_pool_host.alloc(num_tokens)
-            if host_indices is None:
-                self.cache.evict_host(num_tokens, ComponentType.SWA)
-                host_indices = self._swa_kv_pool_host.alloc(num_tokens)
-            if host_indices is None:
-                return []
+            # Host buffer is pre-allocated by the Controller.
+            assert host_indices is not None
+            sw_pages = host_indices.numel() // self.tree_core.page_size
             return [
                 PoolTransfer(
                     name=PoolName.SWA,

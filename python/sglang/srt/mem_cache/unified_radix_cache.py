@@ -780,6 +780,27 @@ class UnifiedRadixCache(BasePrefixCache):
         self._drain_device_frees(device_frees)
         return tracker[component_type]
 
+    def _alloc_component_prefetch_host(
+        self, component_type: ComponentType, prefetch_tokens: int
+    ) -> tuple[bool, Optional[torch.Tensor]]:
+        """Alloc a component's PREFETCH host buffer; returns (should_prefetch, host_indices).
+        host_indices is None when it should prefetch but the host pool is exhausted.
+        """
+        if component_type == ComponentType.SWA:
+            sw_pages = (self.sliding_window_size + self.page_size - 1) // self.page_size
+            if sw_pages == 0 or prefetch_tokens // self.page_size < sw_pages:
+                return False, None
+            num_tokens, pool = sw_pages * self.page_size, self.swa_kv_pool_host
+        elif component_type == ComponentType.MAMBA:
+            num_tokens, pool = 1, self.mamba_pool_host
+        else:
+            return False, None
+        host_indices = pool.alloc(num_tokens)
+        if host_indices is None:
+            self.evict_host(num_tokens, component_type)
+            host_indices = pool.alloc(num_tokens)
+        return True, host_indices
+
     # ---- HiCache: Backup / LoadBack ----
 
     def _execute_and_commit_kv_backup(
@@ -1112,21 +1133,29 @@ class UnifiedRadixCache(BasePrefixCache):
 
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
         alloc_failed = False
-        for comp in self.tree_core._components_tuple:
-            if comp.component_type == BASE_COMPONENT_TYPE:
+        for ct in self.tree_core.component_types:
+            if ct == BASE_COMPONENT_TYPE:
                 continue
-            transfers = comp.build_hicache_transfers(
-                last_host_node,
+            # Pre-allocate the component's PREFETCH host buffer so the build stays pure.
+            should_prefetch, comp_host_indices = self._alloc_component_prefetch_host(
+                ct, len(prefetch_key)
+            )
+            if not should_prefetch:
+                continue
+            if comp_host_indices is None:
+                alloc_failed = True
+                break
+            transfers = self.tree_core.build_hicache_transfers(
+                ct,
+                last_host_node.id,
                 CacheTransferPhase.PREFETCH,
+                host_indices=comp_host_indices,
                 token_ids=prefetch_key.token_ids,
                 prefetch_tokens=len(prefetch_key),
                 last_hash=last_hash,
             )
-            if transfers == []:
-                alloc_failed = True
-                break
             if transfers:
-                comp_xfers[comp.component_type] = transfers
+                comp_xfers[ct] = transfers
         kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=host_indices)
         sidecar_xfers = self._build_sidecar_transfers(
             CacheTransferPhase.PREFETCH, kv_xfer, comp_xfers

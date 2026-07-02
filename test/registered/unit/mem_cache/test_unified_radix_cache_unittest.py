@@ -3561,6 +3561,49 @@ class UnifiedRadixCacheSuite:
         cd.value, cd.host_value = None, None
         self.assertFalse(tree.tree_core.load_back_mamba_needs_slot(node.id))
 
+    def test_alloc_component_prefetch_host_swa(self):
+        if not self.cfg.has_swa or self.cfg.has_mamba or self.cfg.page_size != 1:
+            self.skipTest("requires page_size=1 Full+SWA")
+        tree, _, _ = self._build_hicache_fixture()
+        sw = tree.sliding_window_size
+        # below a full window -> does not participate, no alloc
+        self.assertEqual(
+            tree._alloc_component_prefetch_host(ComponentType.SWA, sw - 1),
+            (False, None),
+        )
+        # a full window available -> participates, allocs one window of host pages
+        should_prefetch, host = tree._alloc_component_prefetch_host(
+            ComponentType.SWA, sw
+        )
+        self.assertTrue(should_prefetch)
+        self.assertEqual(int(host.numel()), sw)
+        # a non-participating component never allocs
+        self.assertEqual(
+            tree._alloc_component_prefetch_host(ComponentType.FULL, sw), (False, None)
+        )
+
+    def test_alloc_component_prefetch_host_swa_pool_exhausted(self):
+        if not self.cfg.has_swa or self.cfg.has_mamba or self.cfg.page_size != 1:
+            self.skipTest("requires page_size=1 Full+SWA")
+        tree, _, _ = self._build_hicache_fixture()
+        sw = tree.sliding_window_size
+        # pool can't satisfy even after evict -> participates but aborts (no buffer)
+        with mock.patch.object(tree.swa_kv_pool_host, "alloc", return_value=None):
+            self.assertEqual(
+                tree._alloc_component_prefetch_host(ComponentType.SWA, sw), (True, None)
+            )
+
+    def test_alloc_component_prefetch_host_mamba(self):
+        if not self.cfg.has_mamba or self.cfg.has_swa or self.cfg.page_size != 1:
+            self.skipTest("requires page_size=1 Full+Mamba")
+        tree, _, _ = self._build_hicache_fixture()
+        # mamba always participates and allocs exactly one page
+        should_prefetch, host = tree._alloc_component_prefetch_host(
+            ComponentType.MAMBA, 0
+        )
+        self.assertTrue(should_prefetch)
+        self.assertEqual(int(host.numel()), 1)
+
     def test_hicache_swa_host_best_match_keeps_device_anchor(self):
         if not self.cfg.has_swa or self.cfg.has_mamba or self.cfg.page_size != 1:
             self.skipTest("requires page_size=1 Full+SWA")

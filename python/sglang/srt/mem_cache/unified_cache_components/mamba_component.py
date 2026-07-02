@@ -358,6 +358,7 @@ class MambaComponent(TreeComponent):
         phase: CacheTransferPhase,
         *,
         mamba_pool_idx: Optional[torch.Tensor] = None,
+        host_indices: Optional[torch.Tensor] = None,
         token_ids: Optional[Sequence[int]] = None,
         prefetch_tokens: int = 0,
         last_hash: Optional[str] = None,
@@ -420,12 +421,8 @@ class MambaComponent(TreeComponent):
             ]
 
         if phase == CacheTransferPhase.PREFETCH:
-            host_indices = self._mamba_pool_host.alloc(1)
-            if host_indices is None:
-                self.cache.evict_host(1, ComponentType.MAMBA)
-                host_indices = self._mamba_pool_host.alloc(1)
-            if host_indices is None:
-                return []
+            # Host buffer is pre-allocated by the Controller.
+            assert host_indices is not None
             return [
                 PoolTransfer(
                     name=PoolName.MAMBA,

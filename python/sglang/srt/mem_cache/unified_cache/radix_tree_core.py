@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import sys
 from array import array
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import torch
 
@@ -886,6 +886,29 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         """Whether load-back must allocate a device mamba slot: host-only state to restore."""
         cd = self.node_by_id(node_id).component_data[ComponentType.MAMBA]
         return cd.value is None and cd.host_value is not None
+
+    def build_hicache_transfers(
+        self,
+        component_type: ComponentType,
+        node_id: NodeId,
+        phase: CacheTransferPhase,
+        *,
+        mamba_pool_idx: Optional[torch.Tensor] = None,
+        host_indices: Optional[torch.Tensor] = None,
+        token_ids: Optional[Sequence[int]] = None,
+        prefetch_tokens: int = 0,
+        last_hash: Optional[str] = None,
+    ) -> Optional[list[PoolTransfer]]:
+        """Route a build_hicache_transfers call to the component for the given type."""
+        return self.components[component_type].build_hicache_transfers(
+            self.node_by_id(node_id),
+            phase,
+            mamba_pool_idx=mamba_pool_idx,
+            host_indices=host_indices,
+            token_ids=token_ids,
+            prefetch_tokens=prefetch_tokens,
+            last_hash=last_hash,
+        )
 
     def build_load_back_spec(
         self, node_id: NodeId, mamba_pool_idx: Optional[torch.Tensor] = None
