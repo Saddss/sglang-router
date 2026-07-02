@@ -49,9 +49,6 @@ class KVArgs:
     state_item_lens: List[List[int]]
     # Per-tensor TP slice dim, used when prefill/decode attn_tp_size differ.
     state_dim_per_tensor: List[List[int]]
-    # Parallel to state_types. Values are "target" or "draft" and only affect
-    # index payload generation; transfer backends still dispatch by state_types.
-    state_index_sources: List[str]
     ib_device: str
     ib_traffic_class: str
     gpu_id: int

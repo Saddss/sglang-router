@@ -1025,30 +1025,18 @@ class SchedulerDisaggregationPrefillMixin:
                     .numpy()
                 ]
 
-            def _state_pool(source: str):
-                if source == "draft" and self.draft_token_to_kv_pool is not None:
-                    return self.draft_token_to_kv_pool
-                return self.token_to_kv_pool_allocator.get_kvcache()
-
-            def _swa_payload(source: str = "target"):
+            def _swa_payload():
                 window_size = self.sliding_window_size
                 window_start = max(0, seq_len - window_size)
                 window_start = (window_start // page_size) * page_size
                 window_kv_indices_full = self.req_to_token_pool.req_to_token[
                     req.req_pool_idx, window_start:seq_len
                 ]
-                if source == "draft" and self.draft_token_to_kv_pool is not None:
-                    window_kv_indices_swa = (
-                        self.draft_token_to_kv_pool.translate_loc_from_full_to_swa(
-                            window_kv_indices_full
-                        )
+                window_kv_indices_swa = (
+                    self.token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
+                        window_kv_indices_full
                     )
-                else:
-                    window_kv_indices_swa = (
-                        self.token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
-                            window_kv_indices_full
-                        )
-                    )
+                )
                 return kv_to_page_indices(
                     window_kv_indices_swa.cpu().numpy(), page_size
                 )
@@ -1059,11 +1047,11 @@ class SchedulerDisaggregationPrefillMixin:
                 ]
                 return kv_to_page_indices(kv_indices_full.cpu().numpy(), page_size)
 
-            def _swa_ring_payload(source: str = "target"):
+            def _swa_ring_payload():
                 # Unified_kv SWA ring rows (req_pool_idx*ring_stride + pos%ring_stride)
                 # for the last `window` positions, in ascending position order so
                 # decode (its own req_pool_idx) matches positionally.
-                _pool = _state_pool(source)
+                _pool = self.token_to_kv_pool_allocator.get_kvcache()
                 ring_stride = _pool.unified_swa_ring_size
                 window_size = _pool.unified_swa_window
                 window_start = max(0, seq_len - window_size)
@@ -1072,10 +1060,15 @@ class SchedulerDisaggregationPrefillMixin:
                 ring_rows = state_slot * ring_stride + (positions % ring_stride)
                 return ring_rows.astype(np.int32)
 
-            def _c128_state_payload(source: str = "target"):
-                _pool = _state_pool(source)
+            def _c128_state_payload():
                 online = is_dsv4_c128_online_enabled()
-                ring_size = 1 if online else _pool.get_ring_size(128)
+                ring_size = (
+                    1
+                    if online
+                    else self.token_to_kv_pool_allocator.get_kvcache().get_ring_size(
+                        128
+                    )
+                )
                 return get_dsv4_c128_state_indices(
                     int(req.req_pool_idx),
                     c128_seq_len,
@@ -1086,18 +1079,12 @@ class SchedulerDisaggregationPrefillMixin:
             state_types = (
                 self.disagg_prefill_bootstrap_queue.kv_manager.kv_args.state_types
             )
-            state_sources = getattr(
-                self.disagg_prefill_bootstrap_queue.kv_manager.kv_args,
-                "state_index_sources",
-                ["target"] * len(state_types),
-            )
             state_indices = []
-            for i, st in enumerate(state_types):
-                source = state_sources[i] if i < len(state_sources) else "target"
+            for st in state_types:
                 if st == StateType.MAMBA:
                     state_indices.append(_mamba_payload())
                 elif st == StateType.SWA:
-                    state_indices.append(_swa_payload(source))
+                    state_indices.append(_swa_payload())
                 elif st == StateType.DSA:
                     state_indices.append(_dsa_payload())
                 elif st == StateType.MINIMAX_INDEX_K:
@@ -1105,9 +1092,9 @@ class SchedulerDisaggregationPrefillMixin:
                     # page_size, so reuse the full-seq page-ids.
                     state_indices.append(_dsa_payload())
                 elif st == StateType.SWA_RING:
-                    state_indices.append(_swa_ring_payload(source))
+                    state_indices.append(_swa_ring_payload())
                 elif st == StateType.C128_STATE:
-                    state_indices.append(_c128_state_payload(source))
+                    state_indices.append(_c128_state_payload())
                 else:
                     state_indices.append(None)
 

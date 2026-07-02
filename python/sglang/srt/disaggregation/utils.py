@@ -644,7 +644,6 @@ def append_state_component(
     data_lens: List[int],
     item_lens: List[int],
     dim_per_tensor: Optional[List[int]] = None,
-    index_source: str = "target",
 ) -> None:
     """Append one state component. Caller orders state_types consistently
     on prefill and decode sides."""
@@ -653,7 +652,6 @@ def append_state_component(
     kv_args.state_data_lens.append(data_lens)
     kv_args.state_item_lens.append(item_lens)
     kv_args.state_dim_per_tensor.append(dim_per_tensor or [])
-    kv_args.state_index_sources.append(index_source)
 
 
 def setup_state_kv_args(
@@ -681,18 +679,10 @@ def setup_state_kv_args(
     kv_args.state_data_lens = []
     kv_args.state_item_lens = []
     kv_args.state_dim_per_tensor = []
-    kv_args.state_index_sources = []
 
-    def append_swa_state_components(pool, index_source: str = "target") -> None:
+    def append_swa_state_components(pool) -> None:
         data_ptrs, data_lens, item_lens = pool.get_state_buf_infos()
-        append_state_component(
-            kv_args,
-            StateType.SWA,
-            data_ptrs,
-            data_lens,
-            item_lens,
-            index_source=index_source,
-        )
+        append_state_component(kv_args, StateType.SWA, data_ptrs, data_lens, item_lens)
 
         # unified_kv: the SWA ring lives in the unified buffers (no separate
         # swa_kv_pool) and is addressed per-row, so ship it as SWA_RING.
@@ -709,7 +699,6 @@ def setup_state_kv_args(
                     ring_ptrs,
                     ring_lens,
                     ring_item_lens,
-                    index_source=index_source,
                 )
         if hasattr(pool, "get_c128_state_buf_infos"):
             c128_ptrs, c128_lens, c128_item_lens = pool.get_c128_state_buf_infos()
@@ -720,7 +709,6 @@ def setup_state_kv_args(
                     c128_ptrs,
                     c128_lens,
                     c128_item_lens,
-                    index_source=index_source,
                 )
 
     if isinstance(token_to_kv_pool, MiniMaxSparseKVPool):
@@ -742,7 +730,7 @@ def setup_state_kv_args(
             if draft_token_to_kv_pool is not None and isinstance(
                 draft_token_to_kv_pool, BaseSWAKVPool
             ):
-                append_swa_state_components(draft_token_to_kv_pool, "draft")
+                append_swa_state_components(draft_token_to_kv_pool)
         elif isinstance(token_to_kv_pool, HybridLinearKVPool):
             dim = (
                 token_to_kv_pool.get_state_dim_per_tensor()
