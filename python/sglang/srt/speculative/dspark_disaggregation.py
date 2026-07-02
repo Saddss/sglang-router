@@ -25,6 +25,9 @@ def build_dspark_disagg_draft_input(
         bonus_tokens=last_tokens_tensor.to(dtype=torch.int64),
         new_seq_lens=batch.seq_lens.to(dtype=torch.int64),
         cur_allocated_seq_lens_cpu=batch.seq_lens_cpu,
+        force_no_spec_mask=torch.ones(
+            (last_tokens_tensor.shape[0],), dtype=torch.bool, device=batch.device
+        ),
         topk_p=torch.empty((0, 0), dtype=torch.float32, device=batch.device),
         topk_index=torch.empty((0, 0), dtype=torch.int64, device=batch.device),
         hidden_states=torch.empty((0, 0), dtype=torch.float16, device=batch.device),

@@ -203,6 +203,7 @@ class DSparkDraftInputV2(SpecInput):
     new_seq_lens: torch.Tensor
     main_hidden: Optional[torch.Tensor] = None
     confidence: Optional[torch.Tensor] = None
+    force_no_spec_mask: Optional[torch.Tensor] = None
     verify_done: Optional[torch.cuda.Event] = None
     cur_allocated_seq_lens_cpu: Optional[torch.Tensor] = None
     reserved_seq_lens_cpu: Optional[torch.Tensor] = None
@@ -281,6 +282,7 @@ class DSparkDraftInputV2(SpecInput):
             topk_p=torch.empty((0, 0), device=device, dtype=torch.float32),
             topk_index=torch.empty((0, 0), device=device, dtype=torch.int64),
             hidden_states=torch.empty((0, 0), device=device, dtype=torch.float16),
+            force_no_spec_mask=torch.empty((0,), device=device, dtype=torch.bool),
             verify_done=None,
         )
 
@@ -381,6 +383,9 @@ class DSparkDraftInputV2(SpecInput):
             self.reserved_seq_lens_cpu = self.reserved_seq_lens_cpu[cpu_indices]
             self.reserved_seq_lens_sum = int(self.reserved_seq_lens_cpu.sum().item())
 
+        if self.force_no_spec_mask is not None:
+            self.force_no_spec_mask = self.force_no_spec_mask[new_indices]
+
         if self.future_indices is not None:
             self.future_indices = self.future_indices[new_indices]
             self.direct_carry_valid = False
@@ -421,6 +426,31 @@ class DSparkDraftInputV2(SpecInput):
         else:
             self.reserved_seq_lens_cpu = None
             self.reserved_seq_lens_sum = None
+
+        def get_len(info: DSparkDraftInputV2) -> int:
+            if info.future_indices is not None:
+                return int(info.future_indices.shape[0])
+            return int(info.bonus_tokens.shape[0])
+
+        if self.force_no_spec_mask is not None or spec_info.force_no_spec_mask is not None:
+            self_len = get_len(self)
+            other_len = get_len(spec_info)
+            device = (
+                self.force_no_spec_mask.device
+                if self.force_no_spec_mask is not None
+                else spec_info.force_no_spec_mask.device
+            )
+            self_mask = (
+                self.force_no_spec_mask
+                if self.force_no_spec_mask is not None
+                else torch.zeros((self_len,), dtype=torch.bool, device=device)
+            )
+            other_mask = (
+                spec_info.force_no_spec_mask
+                if spec_info.force_no_spec_mask is not None
+                else torch.zeros((other_len,), dtype=torch.bool, device=device)
+            )
+            self.force_no_spec_mask = torch.cat([self_mask, other_mask], dim=0)
 
         if self.future_indices is not None:
             assert spec_info.future_indices is not None

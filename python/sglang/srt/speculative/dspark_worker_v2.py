@@ -945,6 +945,18 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        force_no_spec_mask = draft_input.force_no_spec_mask
+        if (
+            force_no_spec_mask is not None
+            and force_no_spec_mask.numel() == bs
+        ):
+            force_no_spec_mask = force_no_spec_mask.to(device=device, dtype=torch.bool)
+            forced_bonus = target_predict[:, 0].to(torch.int64)
+            commit_lens[force_no_spec_mask] = 1
+            bonus_tokens[force_no_spec_mask] = forced_bonus[force_no_spec_mask]
+            out_tokens[force_no_spec_mask, :] = 0
+            out_tokens[force_no_spec_mask, 0] = forced_bonus[force_no_spec_mask]
+            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
             on_publish(new_seq_lens)
 
