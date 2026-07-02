@@ -87,8 +87,10 @@ def baseline_scaled_mm(
     ).to(out_dtype)
 
 
-def is_blackwell_supported(device=None) -> bool:
-    return (torch.cuda.get_device_capability(device)[0] in [10, 12]) and (
+def is_sm100_supported(device=None) -> bool:
+    # fp8_blockwise_scaled_grouped_mm dispatches SM90 and SM100-family only;
+    # SM120 raises NotImplementedError until its dispatch lands (PR #28125).
+    return (torch.cuda.get_device_capability(device)[0] == 10) and (
         torch.version.cuda >= "12.8"
     )
 
@@ -100,7 +102,7 @@ def is_sm90_supported(device=None) -> bool:
 
 
 @pytest.mark.skipif(
-    not (is_blackwell_supported() or is_sm90_supported()),
+    not (is_sm100_supported() or is_sm90_supported()),
     reason="fp8_blockwise_scaled_grouped_mm at sgl-kernel is only supported on sm100 or sm90",
 )
 @pytest.mark.parametrize("num_experts", [8, 16, 32, 64, 128])
