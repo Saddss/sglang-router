@@ -361,8 +361,31 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.disable:
             return self.tree_core._empty_match_result
         result = self.tree_core.match_prefix(params)
+        if params.cow_mamba:
+            self._cow_mamba_after_match(params.req, result.best_match_node)
         self._apply_cache_actions(result.cache_actions)
         return result
+
+    def _cow_mamba_after_match(self, req: Req, node_id: NodeId) -> None:
+        """Copy-on-write the matched device mamba state into a per-request slot."""
+        src_index = self.tree_core.mamba_cow_src_index(node_id)
+        if src_index is None:
+            return
+        assert req is not None
+        if req.mamba_pool_idx is None:
+            dst_index = self.req_to_token_pool.mamba_allocator.alloc(1)
+            if dst_index is None:
+                # Pin the window via inc/dec_lock_ref so evict's SWA release
+                # stops at this request's window boundary instead of walking to
+                # root and over-decrementing locks held by other requests.
+                lock_result = self.inc_lock_ref(node_id)
+                self.evict(EvictParams(num_tokens=0, mamba_num=1))
+                dst_index = self.req_to_token_pool.mamba_allocator.alloc(1)
+                self.dec_lock_ref(node_id, lock_result.to_dec_params())
+                assert dst_index is not None, "Can not alloc mamba cache"
+            req.mamba_pool_idx = dst_index[0]
+        req.mamba_cow_src_index = src_index
+        req.mamba_needs_clear = False
 
     def resolve_node_handle(self, node_handle):
         """Look up the node object from its NodeId.

@@ -3585,6 +3585,30 @@ class UnifiedRadixCacheSuite:
         cd.value, cd.host_value = None, None
         self.assertFalse(tree.tree_core.load_back_mamba_needs_slot(node.id))
 
+    def test_mamba_cow_src_index_predicate(self):
+        """Returns the device mamba value to CoW from, or None when device-evicted."""
+        if not self.cfg.has_mamba or self.cfg.has_swa or self.cfg.page_size != 1:
+            self.skipTest("requires page_size=1 Full+Mamba")
+        tree, allocator, req_to_token_pool = self._build_hicache_fixture()
+        chain = self._build_chain_pages(tree, allocator, req_to_token_pool, 3)
+        if not chain:
+            self.skipTest("chain too short")
+        node = chain[-1]
+        cd = node.component_data[ComponentType.MAMBA]
+        dev = torch.tensor([0], dtype=torch.int64)
+        host = torch.tensor([0], dtype=torch.int64)
+
+        # device present -> CoW source is the device value (host backup irrelevant)
+        cd.value, cd.host_value = dev, None
+        self.assertIs(tree.tree_core.mamba_cow_src_index(node.id), dev)
+        cd.value, cd.host_value = dev, host
+        self.assertIs(tree.tree_core.mamba_cow_src_index(node.id), dev)
+        # device evicted -> nothing to CoW from
+        cd.value, cd.host_value = None, host
+        self.assertIsNone(tree.tree_core.mamba_cow_src_index(node.id))
+        cd.value, cd.host_value = None, None
+        self.assertIsNone(tree.tree_core.mamba_cow_src_index(node.id))
+
     def test_alloc_component_prefetch_host_swa(self):
         if not self.cfg.has_swa or self.cfg.has_mamba or self.cfg.page_size != 1:
             self.skipTest("requires page_size=1 Full+SWA")

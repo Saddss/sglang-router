@@ -79,14 +79,11 @@ class MambaComponent(TreeComponent):
         value_chunks: list[torch.Tensor],
         best_value_len: int,
     ) -> MatchResult:
-        cow_mamba = params.cow_mamba
-        req = params.req
         last_node = result.best_match_node
 
         # HiCache can still use prefix matches and load back host-backed Mamba
-        # states. We temporarily skip branching-state fill in that mode and can
-        # add a HiCache-aware branching policy later.
-        if self.cache.cache_controller is None and len(value_chunks) > best_value_len:
+        # states, so branching-state fill is skipped while HiCache is enabled.
+        if not self.tree_core.enable_hicache and len(value_chunks) > best_value_len:
             chunk_size = get_global_server_args().mamba_cache_chunk_size
             aligned_seqlen = (
                 sum(len(v) for v in value_chunks) // chunk_size
@@ -94,26 +91,6 @@ class MambaComponent(TreeComponent):
             branching_seqlen = aligned_seqlen if aligned_seqlen > 0 else None
         else:
             branching_seqlen = None
-
-        mamba_value = last_node.component_data[self.component_type].value
-        if cow_mamba and mamba_value is not None:
-            assert req is not None
-            if req.mamba_pool_idx is None:
-                dst_index = self.cache.req_to_token_pool.mamba_allocator.alloc(1)
-                if dst_index is None:
-                    # Capture the inc result and thread swa_uuid_for_lock back
-                    # into dec. Without it, SWA's release walks past this
-                    # request's window boundary all the way to root and
-                    # over-decrements SWA locks held by other resident requests
-                    # on ancestor nodes.
-                    lock_result = self.cache.inc_lock_ref(last_node.id)
-                    self.cache.evict(EvictParams(num_tokens=0, mamba_num=1))
-                    dst_index = self.cache.req_to_token_pool.mamba_allocator.alloc(1)
-                    self.cache.dec_lock_ref(last_node.id, lock_result.to_dec_params())
-                    assert dst_index is not None, "Can not alloc mamba cache"
-                req.mamba_pool_idx = dst_index[0]
-            req.mamba_cow_src_index = mamba_value
-            req.mamba_needs_clear = False
 
         # HiCache: if mamba was evicted from device but has host backup,
         # ensure mamba_host_hit_length >= 1 so load_back is triggered.
