@@ -362,13 +362,13 @@ class UnifiedRadixCache(BasePrefixCache):
             return self.tree_core._empty_match_result
         result = self.tree_core.match_prefix(params)
         if params.cow_mamba:
-            self._cow_mamba_after_match(params.req, result.best_match_node)
+            self.finalize_match_mamba_cow(params.req, result.best_match_node)
         self._apply_cache_actions(result.cache_actions)
         return result
 
-    def _cow_mamba_after_match(self, req: Req, node_id: NodeId) -> None:
+    def finalize_match_mamba_cow(self, req: Req, node_id: NodeId) -> None:
         """Copy-on-write the matched device mamba state into a per-request slot."""
-        src_index = self.tree_core.mamba_cow_src_index(node_id)
+        src_index = self.tree_core.mamba_device_value(node_id)
         if src_index is None:
             return
         assert req is not None

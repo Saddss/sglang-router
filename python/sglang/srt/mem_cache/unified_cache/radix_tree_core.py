@@ -887,8 +887,8 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         cd = self.node_by_id(node_id).component_data[ComponentType.MAMBA]
         return cd.value is None and cd.host_value is not None
 
-    def mamba_cow_src_index(self, node_id: NodeId) -> Optional[torch.Tensor]:
-        """The matched node's device mamba state to copy-on-write from, or None if evicted."""
+    def mamba_device_value(self, node_id: NodeId) -> Optional[torch.Tensor]:
+        """The matched node's device mamba value to copy-on-write from, or None if evicted."""
         return self.node_by_id(node_id).component_data[ComponentType.MAMBA].value
 
     def build_hicache_transfers(

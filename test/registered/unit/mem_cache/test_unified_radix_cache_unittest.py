@@ -3585,7 +3585,7 @@ class UnifiedRadixCacheSuite:
         cd.value, cd.host_value = None, None
         self.assertFalse(tree.tree_core.load_back_mamba_needs_slot(node.id))
 
-    def test_mamba_cow_src_index_predicate(self):
+    def test_mamba_device_value_predicate(self):
         """Returns the device mamba value to CoW from, or None when device-evicted."""
         if not self.cfg.has_mamba or self.cfg.has_swa or self.cfg.page_size != 1:
             self.skipTest("requires page_size=1 Full+Mamba")
@@ -3600,14 +3600,14 @@ class UnifiedRadixCacheSuite:
 
         # device present -> CoW source is the device value (host backup irrelevant)
         cd.value, cd.host_value = dev, None
-        self.assertIs(tree.tree_core.mamba_cow_src_index(node.id), dev)
+        self.assertIs(tree.tree_core.mamba_device_value(node.id), dev)
         cd.value, cd.host_value = dev, host
-        self.assertIs(tree.tree_core.mamba_cow_src_index(node.id), dev)
+        self.assertIs(tree.tree_core.mamba_device_value(node.id), dev)
         # device evicted -> nothing to CoW from
         cd.value, cd.host_value = None, host
-        self.assertIsNone(tree.tree_core.mamba_cow_src_index(node.id))
+        self.assertIsNone(tree.tree_core.mamba_device_value(node.id))
         cd.value, cd.host_value = None, None
-        self.assertIsNone(tree.tree_core.mamba_cow_src_index(node.id))
+        self.assertIsNone(tree.tree_core.mamba_device_value(node.id))
 
     def test_alloc_component_prefetch_host_swa(self):
         if not self.cfg.has_swa or self.cfg.has_mamba or self.cfg.page_size != 1:
