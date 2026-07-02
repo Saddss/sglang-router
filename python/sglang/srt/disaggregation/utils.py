@@ -87,19 +87,10 @@ def _get_failure_prob() -> float:
 def _poll_with_failure_injection(pollers) -> List[int]:
     if (failure_prob := _get_failure_prob()) > 0:
         return [
-            int(KVPoll.Success)
-            if poller is None
-            else (
-                int(KVPoll.Failed)
-                if random.random() < failure_prob
-                else int(poller.poll())
-            )
+            int(KVPoll.Failed) if random.random() < failure_prob else int(poller.poll())
             for poller in pollers
         ]
-    return [
-        int(KVPoll.Success) if poller is None else int(poller.poll())
-        for poller in pollers
-    ]
+    return [int(poller.poll()) for poller in pollers]
 
 
 def _is_fake_transfer(req: Req, server_args: ServerArgs) -> bool:
@@ -118,8 +109,6 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers, server_args) -> N
     for i, poll_val in enumerate(polls):
         if poll_val == int(KVPoll.Success):
             decode_req = decode_reqs[i]
-            if getattr(decode_req, "kv_receiver", None) is None:
-                continue
             if _is_fake_transfer(decode_req.req, server_args):
                 continue
             actual_room = metadata_buffers.bootstrap_room[
@@ -180,8 +169,6 @@ def poll_and_all_reduce_with_staging(
 ):
     """Staging-aware polling: advance scatter, demote incomplete transfers, all_reduce."""
     for decode_req in decode_reqs:
-        if decode_req.kv_receiver is None:
-            continue
         if decode_req.kv_receiver.require_staging and not staging_handler.is_done(
             decode_req
         ):
@@ -191,8 +178,6 @@ def poll_and_all_reduce_with_staging(
     receivers = [dr.kv_receiver for dr in decode_reqs]
     raw_polls = _poll_with_failure_injection(receivers)
     for i, decode_req in enumerate(decode_reqs):
-        if decode_req.kv_receiver is None:
-            continue
         if raw_polls[i] == int(KVPoll.Success):
             if decode_req.kv_receiver.require_staging and not staging_handler.is_done(
                 decode_req
