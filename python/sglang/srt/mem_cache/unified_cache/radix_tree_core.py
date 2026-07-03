@@ -19,6 +19,7 @@ completes.
 
 from __future__ import annotations
 
+import logging
 import sys
 from array import array
 from typing import TYPE_CHECKING, Any, Optional, Sequence
@@ -70,6 +71,8 @@ from sglang.srt.mem_cache.utils import (
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+
+logger = logging.getLogger(__name__)
 
 
 class UnifiedTreeNode:
@@ -1000,6 +1003,290 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             if t:
                 comp_xfers[comp.component_type] = t
         return device_value, comp_xfers
+
+    def sanity_check(
+        self,
+        ongoing_write_through: list[tuple[int, NodeId]],
+        ongoing_load_back: list[tuple[int, NodeId]],
+    ) -> None:
+        """Verify tree-structure, leaf-set, LRU, size, and ongoing-op invariants; raise
+        AssertionError on any violation. ongoing_* args are (id, node_id) pairs.
+        """
+        errors: list[str] = []
+        E = errors.append
+        all_nodes = self._collect_all_nodes()
+        all_node_set = set(all_nodes)
+        FCT = BASE_COMPONENT_TYPE
+
+        # ── PART 1: Tree Structure ──
+        # Root state
+        if self.root_node.component_data[FCT].value is None:
+            E("[Root] root missing Full device value")
+        if self.root_node.component_data[FCT].lock_ref <= 0:
+            E(
+                f"[Root] root Full lock_ref={self.root_node.component_data[FCT].lock_ref}"
+            )
+        if self.root_node.parent is not None:
+            E("[Root] root has a parent pointer")
+        # Parent ↔ child bidirectional consistency
+        for node in all_nodes:
+            for child in node.children.values():
+                if child.parent is not node:
+                    pid = child.parent.id if child.parent else None
+                    E(f"[Tree] child {child.id} parent={pid}, expected {node.id}")
+                if child.key is None:
+                    E(f"[Tree] node {child.id} has no key")
+
+        # ── PART 2: Per-node state machine and leaf qualification ──
+        expected_dev_leaves: set[UnifiedTreeNode] = set()
+        expected_hst_leaves: set[UnifiedTreeNode] = set()
+
+        for node in all_nodes:
+            if node is self.root_node:
+                continue
+            nid = node.id
+            full_dev = node.component_data[FCT].value is not None
+            full_hst = node.component_data[FCT].host_value is not None
+
+            # Full is the tree backbone, so aux data requires Full data.
+            for ct in self.tree_components:
+                if ct == FCT:
+                    continue
+                cd = node.component_data[ct]
+                if cd.value is not None and not full_dev:
+                    E(f"node {nid} {ct} device present but Full.value=None")
+                if cd.host_value is not None and not full_hst:
+                    E(f"node {nid} {ct} host present but Full.host_value=None")
+
+            # Every node must keep Full data on at least one layer.
+            if not full_dev and not full_hst:
+                E(f"node {nid} dead: no Full device and no Full host")
+
+            # Parent prefixes must keep data whenever the child does.
+            if node.parent is not None and node.parent is not self.root_node:
+                p_dev = node.parent.component_data[FCT].value is not None
+                p_hst = node.parent.component_data[FCT].host_value is not None
+                if full_dev and not p_dev:
+                    E(f"node {nid} device present but parent {node.parent.id} evicted")
+                if full_hst and not p_hst and not self.is_write_back:
+                    E(f"node {nid} backed up but parent {node.parent.id} not backed up")
+
+            # Lock hierarchy and counters must stay sane.
+            fl = node.component_data[FCT].lock_ref
+            for ct in self.tree_components:
+                cd = node.component_data[ct]
+                if cd.lock_ref < 0:
+                    E(f"node {nid} {ct} lock_ref={cd.lock_ref}")
+                if cd.host_lock_ref < 0:
+                    E(f"node {nid} {ct} host_lock_ref={cd.host_lock_ref}")
+                if ct != FCT and fl < cd.lock_ref:
+                    E(f"node {nid} full_lock={fl} < {ct}_lock={cd.lock_ref}")
+                if cd.value is None and cd.lock_ref > 0:
+                    E(f"node {nid} {ct} evicted but lock_ref={cd.lock_ref}")
+
+            # Collect expected leaf qualification (single pass)
+            if self._is_device_leaf(node):
+                expected_dev_leaves.add(node)
+            if self._is_host_leaf(node):
+                expected_hst_leaves.add(node)
+
+        # ── PART 3: Tracking structures ──
+
+        # Device leaf set must match the expected leaves.
+        if self.evictable_device_leaves != expected_dev_leaves:
+            extra = self.evictable_device_leaves - expected_dev_leaves
+            missing = expected_dev_leaves - self.evictable_device_leaves
+            if extra:
+                E(f"D-leaf extra: {[n.id for n in list(extra)[:5]]}")
+            if missing:
+                E(f"D-leaf missing: {[n.id for n in list(missing)[:5]]}")
+
+        # Host leaf set must match the expected leaves.
+        if self.evictable_host_leaves != expected_hst_leaves:
+            extra = self.evictable_host_leaves - expected_hst_leaves
+            missing = expected_hst_leaves - self.evictable_host_leaves
+            if extra:
+                E(f"H-leaf extra: {[n.id for n in list(extra)[:5]]}")
+            if missing:
+                E(f"H-leaf missing: {[n.id for n in list(missing)[:5]]}")
+
+        # D-leaf ∩ H-leaf = ∅
+        overlap = self.evictable_device_leaves & self.evictable_host_leaves
+        if overlap:
+            E(
+                f"[Leaf] {len(overlap)} in both sets: {[n.id for n in list(overlap)[:5]]}"
+            )
+
+        # Stale nodes: leaf sets must only contain tree-reachable nodes
+        stale = self.evictable_device_leaves - all_node_set
+        if stale:
+            E(
+                f"{len(stale)} stale nodes in device_leaves: {[n.id for n in list(stale)[:5]]}"
+            )
+        stale = self.evictable_host_leaves - all_node_set
+        if stale:
+            E(
+                f"{len(stale)} stale nodes in host_leaves: {[n.id for n in list(stale)[:5]]}"
+            )
+
+        # Per-component LRU tracking
+        for ct in self.tree_components:
+            lru = self.lru_lists[ct]
+            if ct == FCT:
+                # Full uses leaf sets, not LRU
+                if len(lru.cache) > 0:
+                    E(f"Full device LRU not empty: {len(lru.cache)}")
+                if len(self.host_lru_lists[ct].cache) > 0:
+                    E(f"Full host LRU not empty: {len(self.host_lru_lists[ct].cache)}")
+            else:
+                # Aux device values must match the device LRU.
+                tree_ids = {
+                    n.id
+                    for n in all_nodes
+                    if n is not self.root_node
+                    and n.component_data[ct].value is not None
+                }
+                lru_ids = set(lru.cache.keys())
+                if tree_ids != lru_ids:
+                    E(
+                        f"{ct} device LRU: "
+                        f"+tree={tree_ids - lru_ids}, +lru={lru_ids - tree_ids}"
+                    )
+                # Aux host-only states must match the host LRU.
+                host_lru = self.host_lru_lists[ct]
+                s3_ids = {
+                    n.id
+                    for n in all_nodes
+                    if n is not self.root_node
+                    and n.component_data[ct].value is None
+                    and n.component_data[ct].host_value is not None
+                }
+                host_lru_ids = set(host_lru.cache.keys())
+                if s3_ids != host_lru_ids:
+                    E(
+                        f"{ct} host LRU: "
+                        f"+S3={s3_ids - host_lru_ids}, +lru={host_lru_ids - s3_ids}"
+                    )
+                # The same aux node must not appear in both device and host LRU.
+                inv5_overlap = lru_ids & host_lru_ids
+                if inv5_overlap:
+                    E(f"{ct} in both device and host LRU: {inv5_overlap}")
+                # Linked-list integrity
+                self._check_lru_linked_list(lru, ct, "device", errors)
+                self._check_lru_linked_list(host_lru, ct, "host", errors)
+
+        # ── PART 4: Size Accounting ──
+        for ct in self.tree_components:
+            evictable = 0
+            protected = 0
+            for n in all_nodes:
+                if n is self.root_node:
+                    continue
+                cd = n.component_data[ct]
+                if cd.value is not None:
+                    toks = len(cd.value)
+                    if cd.lock_ref > 0:
+                        protected += toks
+                    else:
+                        evictable += toks
+            if self.component_evictable_size_[ct] != evictable:
+                E(
+                    f"[Size] {ct} evictable={self.component_evictable_size_[ct]} "
+                    f"!= recomputed={evictable}"
+                )
+            if self.component_protected_size_[ct] != protected:
+                E(
+                    f"[Size] {ct} protected={self.component_protected_size_[ct]} "
+                    f"!= recomputed={protected}"
+                )
+
+        # ── PART 5: Ongoing Operations ──
+        for nid, node_id in ongoing_write_through:
+            n = self.node_by_id(node_id)
+            if n not in all_node_set:
+                E(f"[Ongoing] write_through node {nid} not in tree")
+            elif n.component_data[FCT].lock_ref <= 0:
+                E(
+                    f"[Ongoing] write_through node {nid} lock_ref={n.component_data[FCT].lock_ref}"
+                )
+        for nid, node_id in ongoing_load_back:
+            n = self.node_by_id(node_id)
+            if n not in all_node_set:
+                E(f"[Ongoing] load_back node {nid} not in tree")
+            elif n.component_data[FCT].lock_ref <= 0:
+                E(
+                    f"[Ongoing] load_back node {nid} lock_ref={n.component_data[FCT].lock_ref}"
+                )
+
+        if errors:
+            msg = (
+                f"Sanity check FAILED ({len(errors)} violations "
+                f"across {len(all_nodes)} nodes):\n"
+                + "\n".join(f"  {e}" for e in errors)
+            )
+            logger.error(msg)
+            self.pretty_print()
+            raise AssertionError(msg)
+
+    def _collect_all_nodes(self) -> list[UnifiedTreeNode]:
+        nodes = []
+        stack = [self.root_node]
+        while stack:
+            node = stack.pop()
+            nodes.append(node)
+            stack.extend(node.children.values())
+        return nodes
+
+    def pretty_print(self) -> None:
+        stack = [(self.root_node, 0)]
+        while stack:
+            node, indent = stack.pop()
+            component_str = " ".join(
+                f"{ct}={'yes' if node.component_data[ct].value is not None else 'no'}"
+                for ct in self.tree_components
+            )
+            print(
+                " " * indent,
+                f"[{node.id}]",
+                len(node.key),
+                f"full_lock={node.component_data[BASE_COMPONENT_TYPE].lock_ref}",
+                component_str,
+            )
+            for child in node.children.values():
+                stack.append((child, indent + 2))
+
+    def _check_lru_linked_list(
+        self,
+        lru: UnifiedLRUList,
+        ct: ComponentType,
+        label: str,
+        errors: list[str],
+    ) -> None:
+        """Walk a LRU doubly-linked list, collect integrity errors."""
+        pt = lru._pt  # use LRU's own pointer slot
+        visited: set[int] = set()
+        x = lru.head.lru_next[pt]
+        prev = lru.head
+        while x is not None and x != lru.tail:
+            if x.lru_prev[pt] != prev:
+                errors.append(f"[{label}][{ct}] broken prev at node {x.id}")
+            if x.id not in lru.cache:
+                errors.append(f"[{label}][{ct}] node {x.id} in list not cache")
+            if x.id in visited:
+                errors.append(f"[{label}][{ct}] cycle at node {x.id}")
+                break
+            visited.add(x.id)
+            prev = x
+            x = x.lru_next[pt]
+        if x is None:
+            errors.append(
+                f"[{label}][{ct}] broken chain: lru_next is None "
+                f"after node {prev.id if hasattr(prev, 'id') else 'head'}"
+            )
+        if len(visited) != len(lru.cache):
+            errors.append(
+                f"[{label}][{ct}] list={len(visited)} != cache={len(lru.cache)}"
+            )
 
     def insert(self, params: InsertParams) -> InsertResult:
         key = params.key

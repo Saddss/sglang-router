@@ -3317,7 +3317,7 @@ class UnifiedRadixCacheSuite:
         self._backup_tree(tree)
 
         # Verify: every backed-up node's parent is also backed-up (or root)
-        all_nodes = tree._collect_all_nodes()
+        all_nodes = tree.tree_core._collect_all_nodes()
         for node in all_nodes:
             if node is tree.root_node:
                 continue
@@ -3406,7 +3406,7 @@ class UnifiedRadixCacheSuite:
         for i in range(2):  # width: branches off the base prefix
             insert_swa(base[: 2 * ps] + self._make_seq(80000 + 1000 * i, 3), 0)
 
-        self.assertGreaterEqual(len(tree._collect_all_nodes()), 5)
+        self.assertGreaterEqual(len(tree.tree_core._collect_all_nodes()), 5)
 
         # Stepwise eviction -> demote to host, sanity after each round.
         for _ in range(4):

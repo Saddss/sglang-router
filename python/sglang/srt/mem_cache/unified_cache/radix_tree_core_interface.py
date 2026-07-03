@@ -153,3 +153,32 @@ class RadixTreeCoreInterface(ABC):
     ) -> None:
         """Commit a successful backup to the node."""
         ...
+
+    @abstractmethod
+    def store_swa_device_value(self, node_id: NodeId, value: torch.Tensor) -> None:
+        """Stamp a recovered SWA device value onto a node."""
+        ...
+
+    @abstractmethod
+    def build_backup_spec(
+        self, node_id: NodeId
+    ) -> tuple[torch.Tensor, dict[ComponentType, list[PoolTransfer]]]:
+        """Read a node's device->host backup spec (device value + transfers) now."""
+        ...
+
+    @abstractmethod
+    def sanity_check(
+        self,
+        ongoing_write_through: list[tuple[int, NodeId]],
+        ongoing_load_back: list[tuple[int, NodeId]],
+    ) -> None:
+        """Verify tree invariants and raise AssertionError on any violation.
+
+        ongoing_write_through/ongoing_load_back are (id, node_id) pairs for in-flight ops.
+        """
+        ...
+
+    @abstractmethod
+    def pretty_print(self) -> None:
+        """Print the tree structure for debugging."""
+        ...
