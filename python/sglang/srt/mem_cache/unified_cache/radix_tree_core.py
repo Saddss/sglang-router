@@ -979,6 +979,33 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         self._update_evictable_leaf_sets(node)
         return cache_actions
 
+    def collect_full_device_indices(
+        self, from_node_id: NodeId, until_node_id: NodeId
+    ) -> torch.Tensor:
+        """Concatenate FULL device values from ``from_node`` up to (exclusive)
+        ``until_node``, in root order; empty tensor if the path is empty."""
+        until_node = self.node_by_id(until_node_id)
+        prefix_chunks: list[torch.Tensor] = []
+        node = self.node_by_id(from_node_id)
+        while node is not until_node:
+            value = node.component_data[BASE_COMPONENT_TYPE].value
+            assert value is not None
+            prefix_chunks.append(value)
+            node = node.parent
+        if not prefix_chunks:
+            return self._empty_match_result.device_indices
+        prefix_chunks.reverse()
+        return torch.cat(prefix_chunks)
+
+    def is_full_device_evicted(self, node_id: NodeId) -> bool:
+        """Whether the node's FULL device value has been evicted."""
+        return self.node_by_id(node_id).evicted
+
+    @property
+    def empty_match_result(self) -> MatchResult:
+        """A shared empty MatchResult (empty device indices + boundary NodeIds)."""
+        return self._empty_match_result
+
     def _build_backup_kv_action(
         self, node: UnifiedTreeNode, write_back: bool = False
     ) -> BackupKV:

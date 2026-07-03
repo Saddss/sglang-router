@@ -134,6 +134,24 @@ class RadixTreeCoreInterface(ABC):
         """Match a key against the tree; returns device indices + boundary NodeIds."""
         ...
 
+    @property
+    @abstractmethod
+    def empty_match_result(self) -> MatchResult:
+        """A shared empty MatchResult (empty device indices + boundary NodeIds)."""
+        ...
+
+    @abstractmethod
+    def is_full_device_evicted(self, node_id: NodeId) -> bool:
+        """Whether the node's FULL device value has been evicted."""
+        ...
+
+    @abstractmethod
+    def collect_full_device_indices(
+        self, from_node_id: NodeId, until_node_id: NodeId
+    ) -> torch.Tensor:
+        """Concatenate FULL device values from from_node up to (exclusive) until_node."""
+        ...
+
     @abstractmethod
     def insert(self, params: InsertParams) -> InsertResult:
         """Insert device values to the tree per the provided key."""

@@ -344,7 +344,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if result is not None:
             return result
         if self.disable:
-            return self.tree_core._empty_match_result
+            return self.tree_core.empty_match_result
         result = self.tree_core.match_prefix(params)
         if params.cow_mamba:
             self._finalize_match_mamba_cow(params.req, result.best_match_node)
@@ -1680,30 +1680,13 @@ class UnifiedRadixCache(BasePrefixCache):
         """Prepare KV cache loading from host to device.
         Returns (device_indices, last_node) tuple."""
         best_match_node_id = params.best_match_node
-        best_match_node = self.resolve_node_handle(best_match_node_id)
         mem_quota = params.mem_quota
         req = params.req
         assert req is not None
         last_best_match_device_node_id = req.last_node
-        last_best_match_device_node = self.resolve_node_handle(
-            last_best_match_device_node_id
-        )
-
-        def _collect_new_prefix_indices() -> torch.Tensor:
-            prefix_chunks: list[torch.Tensor] = []
-            node = best_match_node
-            while node is not last_best_match_device_node:
-                value = node.component_data[BASE_COMPONENT_TYPE].value
-                assert value is not None
-                prefix_chunks.append(value)
-                node = node.parent
-            if not prefix_chunks:
-                return self.tree_core._empty_match_result.device_indices
-            prefix_chunks.reverse()
-            return torch.cat(prefix_chunks)
 
         if (
-            best_match_node.evicted
+            self.tree_core.is_full_device_evicted(best_match_node_id)
             or params.host_hit_length > 0
             or (
                 req is not None
@@ -1711,22 +1694,24 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         ):
             if self._load_back(best_match_node_id, mem_quota, req=req):
-                new_indices = _collect_new_prefix_indices()
+                new_indices = self.tree_core.collect_full_device_indices(
+                    best_match_node_id, last_best_match_device_node_id
+                )
                 if new_indices.numel() == 0:
                     return (
-                        self.tree_core._empty_match_result.device_indices,
+                        self.tree_core.empty_match_result.device_indices,
                         last_best_match_device_node_id,
                     )
 
                 logger.debug(
                     "init_load_back success: loaded %d tokens for node %d",
                     len(new_indices),
-                    best_match_node.id,
+                    best_match_node_id,
                 )
                 return new_indices, best_match_node_id
 
         return (
-            self.tree_core._empty_match_result.device_indices,
+            self.tree_core.empty_match_result.device_indices,
             last_best_match_device_node_id,
         )
 
