@@ -681,7 +681,7 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
         self._validate_weight_prefix(layer, weight_prefix)
 
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
-        weight.data = npu_format_cast(weight.data.transpose(1, 2))
+        weight.data = npu_format_cast(weight)
         setattr(
             layer,
             f"{weight_prefix}_weight",
