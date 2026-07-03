@@ -419,7 +419,7 @@ class TestUnifiedRadixCacheEagleHiCacheStorageKey(CustomTestCase):
 
         controller = FakeCacheController()
         tree.cache_controller = controller
-        tree.prefetch_from_storage("req", tree.root_node, tokens)
+        tree.prefetch_from_storage("req", tree.root_node.id, tokens)
 
         _, _, storage_key, _, _, _ = controller.prefetch_args
         self.assertIsInstance(storage_key, RadixKey)
@@ -2623,7 +2623,9 @@ class UnifiedRadixCacheSuite:
             prefetch_threshold=1,
         )
         req_id = "l3-prefetch-req"
-        cons.prefetch_from_storage(req_id, cons.root_node, array("q", seq), None, None)
+        cons.prefetch_from_storage(
+            req_id, cons.root_node.id, array("q", seq), None, None
+        )
         self._run_prefetch_to_completion(cons, req_id)
         cons.drain_storage_control_queues()
 
@@ -2709,7 +2711,9 @@ class UnifiedRadixCacheSuite:
         return cons
 
     def _consume_prefetch(self, cons, seq, req_id):
-        cons.prefetch_from_storage(req_id, cons.root_node, array("q", seq), None, None)
+        cons.prefetch_from_storage(
+            req_id, cons.root_node.id, array("q", seq), None, None
+        )
         self._run_prefetch_to_completion(cons, req_id)
         cons.drain_storage_control_queues()
 

@@ -1083,7 +1083,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def prefetch_from_storage(
         self,
         req_id: str,
-        last_host_node: UnifiedTreeNode,
+        last_host_node_id: NodeId,
         new_input_tokens: list[int],
         last_hash: Optional[str] = None,
         prefix_keys: Optional[list[str]] = None,
@@ -1091,7 +1091,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if not self.enable_storage or self.cache_controller is None:
             return
 
-        extra_key = last_host_node.key.extra_key if last_host_node.key else None
+        extra_key, prefix_tokens = self.tree_core.prefetch_anchor_info(
+            last_host_node_id
+        )
         prefetch_key = RadixKey(
             new_input_tokens,
             extra_key=extra_key,
@@ -1102,11 +1104,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # fully served by L1/L2 (or sub-page residual) -> not an L3 attempt
             return
         # Total request tokens, for the L3 cache-miss-rate metrics.
-        total_tokens = len(new_input_tokens)
-        anchor = last_host_node
-        while anchor is not self.root_node:
-            total_tokens += len(anchor.key)
-            anchor = anchor.parent
+        total_tokens = len(new_input_tokens) + prefix_tokens
         # every candidate with real L3 demand counts as an attempt
         self.cache_controller.prefetch_attempts += 1
         if prefetch_length < self.prefetch_threshold:
@@ -1126,7 +1124,7 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             return
 
-        anchor_lock_params = self.inc_host_lock_ref(last_host_node.id).to_dec_params()
+        anchor_lock_params = self.inc_host_lock_ref(last_host_node_id).to_dec_params()
         host_indices = self.cache_controller.mem_pool_host.alloc(prefetch_length)
         if host_indices is None:
             self.evict_host(prefetch_length)
@@ -1140,10 +1138,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     prefetch_length
                 )
             else:
-                self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
+                self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
                 return
         if host_indices is None:
-            self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
+            self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
             return
 
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
@@ -1162,7 +1160,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 break
             transfers = self.tree_core.build_hicache_transfers(
                 ct,
-                last_host_node.id,
+                last_host_node_id,
                 CacheTransferPhase.PREFETCH,
                 host_indices=comp_host_indices,
                 token_ids=prefetch_key.token_ids,
@@ -1180,7 +1178,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 host_indices=host_indices,
                 extra_pools=[x for xfers in comp_xfers.values() for x in xfers],
             )
-            self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
+            self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
             return
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
@@ -1197,7 +1195,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # (read by the controller's prefetch thread).
         operation.prompt_len = total_tokens
         self.ongoing_prefetch[req_id] = _OngoingPrefetch(
-            last_host_node.id,
+            last_host_node_id,
             prefetch_key,
             host_indices,
             operation,

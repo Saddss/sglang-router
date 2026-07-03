@@ -1090,6 +1090,17 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             comp_xfers=comp_xfers,
         )
 
+    def prefetch_anchor_info(self, node_id: NodeId) -> tuple[Optional[str], int]:
+        """The anchor node's key extra_key and its total prefix token count (root->node)."""
+        node = self.node_by_id(node_id)
+        extra_key = node.key.extra_key if node.key else None
+        prefix_tokens = 0
+        anchor = node
+        while anchor is not self.root_node:
+            prefix_tokens += len(anchor.key)
+            anchor = anchor.parent
+        return extra_key, prefix_tokens
+
     def sanity_check(
         self,
         ongoing_write_through: list[tuple[int, NodeId]],

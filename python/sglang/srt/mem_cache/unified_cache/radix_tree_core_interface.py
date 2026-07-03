@@ -231,6 +231,11 @@ class RadixTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
+    def prefetch_anchor_info(self, node_id: NodeId) -> tuple[Optional[str], int]:
+        """The anchor node's key extra_key and total prefix token count (root->node)."""
+        ...
+
+    @abstractmethod
     def sanity_check(
         self,
         ongoing_write_through: list[tuple[int, NodeId]],

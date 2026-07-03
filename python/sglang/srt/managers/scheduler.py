@@ -2279,7 +2279,7 @@ class Scheduler(
                 )
                 self.tree_cache.prefetch_from_storage(
                     req.rid,
-                    last_host_node,
+                    req.last_host_node,
                     new_input_tokens,
                     last_hash,
                     prefix_keys,
