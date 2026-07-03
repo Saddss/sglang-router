@@ -61,15 +61,20 @@ class SwaRemapping(NamedTuple):
     swa_indices: list[torch.Tensor]
 
 
-class SWARecover(NamedTuple):
-    """Recover an SWA tombstone on insert overlap by adopting the new full's SWA.
-    Locked old full: keep it, remap it onto that SWA, free only the new full.
-    Unlocked old full: free the old full (the tree already took the new full)."""
+class SWARecoverOnFullLocked(NamedTuple):
+    """Recover an SWA tombstone whose full is locked: keep the locked full, remap it
+    onto the incoming full's SWA translation, and free only the incoming full."""
 
     node_id: NodeId
-    old_full: torch.Tensor
-    new_full: torch.Tensor
-    is_full_locked: bool
+    kept_full: torch.Tensor
+    incoming_full: torch.Tensor
+
+
+class SWARebuild(NamedTuple):
+    """Rebuild a node's SWA value by translating its source full value, then store it."""
+
+    node_id: NodeId
+    source_value: torch.Tensor
 
 
 CacheAction = (
@@ -79,5 +84,6 @@ CacheAction = (
     | FreeComponentHostKV
     | BackupKV
     | SwaRemapping
-    | SWARecover
+    | SWARecoverOnFullLocked
+    | SWARebuild
 )

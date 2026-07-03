@@ -51,7 +51,8 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
     SwaRemapping,
-    SWARecover,
+    SWARebuild,
+    SWARecoverOnFullLocked,
 )
 from sglang.srt.mem_cache.unified_cache_components.tree_component import (
     CacheTransferPhase,
@@ -1931,6 +1932,42 @@ class UnifiedRadixCacheSuite:
         a_pos = post.index(a_node)
         self.assertLess(side_pos, b_pos, "B was below side in pre, must stay below")
         self.assertLess(b_pos, a_pos, "A was below B in pre, must stay below")
+        tree.sanity_check()
+
+    def test_swa_lru_fresh_leaf_cap_rebuilds_both_nodes(self):
+        if not self._swa_pinning_cfg_supported():
+            self.skipTest("requires SWA-only config with node size >= cushion")
+        tree, allocator, req_to_token_pool = build_fixture(self.cfg)
+
+        # A single fresh in-window leaf longer than the cushion is cap-split into
+        # an older prefix + a one-window tail; both are rebuilt via SWARebuild.
+        seq = self._make_seq(1, 8)
+        self._insert(tree, allocator, req_to_token_pool, seq)
+
+        order = self._swa_lru_order(tree)
+        self.assertEqual(len(order), 2)
+        tail, prefix = order[0], order[1]
+
+        # Both nodes received an SWA value at apply time.
+        tail_swa = tail.component_data[ComponentType.SWA].value
+        prefix_swa = prefix.component_data[ComponentType.SWA].value
+        self.assertIsNotNone(tail_swa)
+        self.assertIsNotNone(prefix_swa)
+
+        # The in-window tail leaf is more-MRU (order[0]) than its older prefix
+        # parent (order[1]); the tail is capped to one cushion.
+        cushion = self.cfg.sliding_window_size + self.cfg.page_size
+        self.assertEqual(len(tail.children), 0)
+        self.assertIs(prefix, tail.parent)
+        self.assertLess(len(tail.key), cushion)
+        self.assertEqual(len(tail.key) + len(prefix.key), len(seq))
+
+        # Rebuilt SWA spans the whole leaf, and evictable SWA size matches it.
+        self.assertEqual(len(tail_swa) + len(prefix_swa), len(seq))
+        self.assertEqual(
+            tree.tree_core.component_evictable_size_[ComponentType.SWA], len(seq)
+        )
+
         tree.sanity_check()
 
     def test_swa_eager_eviction_on_unfinished_req(self):
@@ -4942,56 +4979,55 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
         self.assertEqual(calls[0].kwargs["extra_pools"][0].name, PoolName.MAMBA)
         self.assertIs(calls[0].kwargs["extra_pools"][0].host_indices, indices)
 
-    def test_apply_cache_action_routes_swa_recover(self):
+    def test_apply_cache_action_routes_swa_rebuild(self):
         cache = mock.MagicMock()
-        action = SWARecover(
-            node_id=5,
-            old_full=torch.tensor([1, 2]),
-            new_full=torch.tensor([3, 4]),
-            is_full_locked=False,
-        )
+        action = SWARebuild(node_id=5, source_value=torch.tensor([3, 4]))
         UnifiedRadixCache._apply_cache_action(cache, action)
-        cache._apply_swa_recover.assert_called_once_with(action)
+        cache._apply_swa_rebuild.assert_called_once_with(action)
 
-    def test_apply_swa_recover_unlocked(self):
+    def test_apply_swa_rebuild(self):
         cache = mock.MagicMock()
         alloc = cache.token_to_kv_pool_allocator
-        old_full = torch.tensor([1, 2], dtype=torch.int64)
-        new_full = torch.tensor([3, 4], dtype=torch.int64)
+        source_value = torch.tensor([3, 4], dtype=torch.int64)
         swa_value = alloc.translate_loc_from_full_to_swa.return_value
-        UnifiedRadixCache._apply_swa_recover(
-            cache,
-            SWARecover(
-                node_id=5, old_full=old_full, new_full=new_full, is_full_locked=False
-            ),
+        UnifiedRadixCache._apply_swa_rebuild(
+            cache, SWARebuild(node_id=5, source_value=source_value)
         )
-        # the new full is translated to SWA and stamped on the node
-        alloc.translate_loc_from_full_to_swa.assert_called_once_with(new_full)
-        # unlocked: the tree took the new full, so the old full is freed (combined)
-        alloc.free.assert_called_once_with(old_full)
-        alloc.set_full_to_swa_mapping.assert_not_called()
+        # translate the source full to SWA and store it on the node (no free)
+        alloc.translate_loc_from_full_to_swa.assert_called_once_with(source_value)
+        alloc.free.assert_not_called()
         cache.tree_core.store_swa_device_value.assert_called_once_with(5, swa_value)
 
-    def test_apply_swa_recover_locked(self):
+    def test_apply_cache_action_routes_swa_recover_on_full_locked(self):
+        cache = mock.MagicMock()
+        action = SWARecoverOnFullLocked(
+            node_id=5,
+            kept_full=torch.tensor([1, 2]),
+            incoming_full=torch.tensor([3, 4]),
+        )
+        UnifiedRadixCache._apply_cache_action(cache, action)
+        cache._apply_swa_recover_on_full_locked.assert_called_once_with(action)
+
+    def test_apply_swa_recover_on_full_locked(self):
         cache = mock.MagicMock()
         alloc = cache.token_to_kv_pool_allocator
-        old_full = torch.tensor([1, 2], dtype=torch.int64)
-        new_full = torch.tensor([3, 4], dtype=torch.int64)
+        kept_full = torch.tensor([1, 2], dtype=torch.int64)
+        incoming_full = torch.tensor([3, 4], dtype=torch.int64)
         swa_value = alloc.translate_loc_from_full_to_swa.return_value
-        UnifiedRadixCache._apply_swa_recover(
+        UnifiedRadixCache._apply_swa_recover_on_full_locked(
             cache,
-            SWARecover(
-                node_id=5, old_full=old_full, new_full=new_full, is_full_locked=True
+            SWARecoverOnFullLocked(
+                node_id=5, kept_full=kept_full, incoming_full=incoming_full
             ),
         )
-        # locked: keep the old full, remap it onto the new full's SWA translation
-        alloc.translate_loc_from_full_to_swa.assert_called_once_with(new_full)
-        alloc.set_full_to_swa_mapping.assert_called_once_with(old_full, swa_value)
-        # the new full's stale full->swa mapping is cleared, then its slot freed (full-only)
+        # keep the locked full, remap it onto the incoming full's SWA translation
+        alloc.translate_loc_from_full_to_swa.assert_called_once_with(incoming_full)
+        alloc.set_full_to_swa_mapping.assert_called_once_with(kept_full, swa_value)
+        # the incoming full's stale mapping is cleared, then its slot freed (full-only)
         key, val = alloc.full_to_swa_index_mapping.__setitem__.call_args.args
-        self.assertTrue(torch.equal(key, new_full))
+        self.assertTrue(torch.equal(key, incoming_full))
         self.assertEqual(val, 0)
-        alloc.full_attn_allocator.free.assert_called_once_with(new_full)
+        alloc.full_attn_allocator.free.assert_called_once_with(incoming_full)
         alloc.free.assert_not_called()
         cache.tree_core.store_swa_device_value.assert_called_once_with(5, swa_value)
 

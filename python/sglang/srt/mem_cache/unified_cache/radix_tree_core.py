@@ -985,7 +985,7 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         return BackupKV([target.id for target in chain])
 
     def store_swa_device_value(self, node_id: NodeId, value: torch.Tensor) -> None:
-        """Stamp a recovered SWA device value onto a node."""
+        """Store an SWA device value onto a node."""
         self.components[ComponentType.SWA].store_device_value(node_id, value)
 
     def build_backup_spec(self, node_id: NodeId):

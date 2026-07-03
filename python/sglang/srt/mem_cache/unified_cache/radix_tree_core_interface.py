@@ -156,7 +156,7 @@ class RadixTreeCoreInterface(ABC):
 
     @abstractmethod
     def store_swa_device_value(self, node_id: NodeId, value: torch.Tensor) -> None:
-        """Stamp a recovered SWA device value onto a node."""
+        """Store an SWA device value onto a node."""
         ...
 
     @abstractmethod

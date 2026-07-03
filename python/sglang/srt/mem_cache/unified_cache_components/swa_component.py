@@ -20,8 +20,10 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentHostKV,
+    FreeDeviceKV,
     SwaRemapping,
-    SWARecover,
+    SWARebuild,
+    SWARecoverOnFullLocked,
 )
 from sglang.srt.mem_cache.unified_cache_components.tree_component import (
     BASE_COMPONENT_TYPE,
@@ -66,11 +68,6 @@ class SWAComponent(TreeComponent):
         self._swa_kv_pool_host = None
 
     component_type = ComponentType.SWA
-
-    def _translate_full_to_swa(self, full_indices: torch.Tensor) -> torch.Tensor:
-        return self.cache.token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
-            full_indices
-        )
 
     def refresh_lru(
         self,
@@ -189,11 +186,15 @@ class SWAComponent(TreeComponent):
 
         if swa_evicted_seqlen <= total_prefix_len:
             # Branch 1: entire value_slice is within SWA window — recover
-            is_locked = full_cd.lock_ref > 0
             old_full = full_cd.value
-            if not is_locked:
-                full_cd.value = value_slice.clone()
-            cache_actions.append(SWARecover(node.id, old_full, value_slice, is_locked))
+            if full_cd.lock_ref > 0:
+                cache_actions.append(
+                    SWARecoverOnFullLocked(node.id, old_full, value_slice)
+                )
+                return 0
+            full_cd.value = value_slice.clone()
+            cache_actions.append(FreeDeviceKV([old_full]))
+            cache_actions.append(SWARebuild(node.id, value_slice))
             return 0
         elif swa_evicted_seqlen < total_prefix_len + prefix_len:
             # Branch 2: value_slice[start_idx:] is within SWA window — partial recover
@@ -204,9 +205,14 @@ class SWAComponent(TreeComponent):
             if action is not None:
                 cache_actions.append(action)
             new_full = value_slice[start_idx:]
-            if not is_locked:
-                node.component_data[BASE_COMPONENT_TYPE].value = new_full.clone()
-            cache_actions.append(SWARecover(node.id, old_full, new_full, is_locked))
+            if is_locked:
+                cache_actions.append(
+                    SWARecoverOnFullLocked(node.id, old_full, new_full)
+                )
+                return start_idx
+            node.component_data[BASE_COMPONENT_TYPE].value = new_full.clone()
+            cache_actions.append(FreeDeviceKV([old_full]))
+            cache_actions.append(SWARebuild(node.id, new_full))
             return start_idx
         else:
             # Branch 3: entire value_slice is outside SWA window — not consumed
@@ -239,19 +245,18 @@ class SWAComponent(TreeComponent):
             swa_evicted_seqlen % self.tree_core.page_size == 0
         ), f"{ct}: swa_evicted_seqlen must be page-aligned, {swa_evicted_seqlen=}"
 
-        full_value = node.component_data[BASE_COMPONENT_TYPE].value
         if swa_evicted_seqlen <= total_prefix_len:
-            swa_value = self._translate_full_to_swa(full_value)
+            pass  # entire node is within the SWA window
         elif swa_evicted_seqlen < total_prefix_len + prefix_len:
             start_idx = swa_evicted_seqlen - total_prefix_len
             _, action = self.tree_core._split_node(node.key, node, start_idx)
             if action is not None:
                 cache_actions.append(action)
-            full_value = node.component_data[BASE_COMPONENT_TYPE].value
-            swa_value = self._translate_full_to_swa(full_value)
         else:
             return
-        self._store_device_value(node, swa_value)
+        cache_actions.append(
+            SWARebuild(node.id, node.component_data[BASE_COMPONENT_TYPE].value)
+        )
 
     def commit_insert_component_data(
         self,
@@ -265,57 +270,55 @@ class SWAComponent(TreeComponent):
 
         node_start = result.prefix_len
         split_pos = params.swa_evicted_seqlen - node_start
-
-        if split_pos <= 0:
-            swa_value = self._translate_full_to_swa(
-                node.component_data[BASE_COMPONENT_TYPE].value
-            )
-            node.component_data[self.component_type].value = swa_value
-            self.tree_core.lru_lists[self.component_type].insert_mru(node)
-            self.tree_core.component_evictable_size_[self.component_type] += len(
-                swa_value
-            )
-        elif split_pos < len(node.key):
-            # Node straddles the SWA eviction boundary
-            # Split into parent (tombstone, no SWA) and child (with SWA)
-            # After _split_node, `node` becomes the child
-            _, action = self.tree_core._split_node(node.key, node, split_pos)
-            assert action is None, "new leaf cannot be write-through-pending"
-            swa_value = self._translate_full_to_swa(
-                node.component_data[BASE_COMPONENT_TYPE].value
-            )
-            node.component_data[self.component_type].value = swa_value
-            self.tree_core.lru_lists[self.component_type].insert_mru(node)
-            self.tree_core.component_evictable_size_[self.component_type] += len(
-                swa_value
-            )
-        else:
+        if split_pos >= len(node.key):
             # Entire leaf is outside the SWA window — left as a tombstone.
             return
+        if split_pos > 0:
+            # Node straddles the boundary: split into an out-of-window parent
+            # (tombstone) and an in-window child; `node` becomes the child.
+            _, action = self.tree_core._split_node(node.key, node, split_pos)
+            assert action is None, "new leaf cannot be write-through-pending"
+        # Cap the in-window leaf at one window for lock granularity, then rebuild SWA
+        # onto the in-window node(s) at apply time; rebuild the older prefix first so
+        # the in-window tail lands more-MRU.
+        capped_parent = self._maybe_split_leaf_for_swa_lock(node)
+        if capped_parent is not None:
+            result.cache_actions.append(
+                SWARebuild(
+                    capped_parent.id,
+                    capped_parent.component_data[BASE_COMPONENT_TYPE].value,
+                )
+            )
+        result.cache_actions.append(
+            SWARebuild(node.id, node.component_data[BASE_COMPONENT_TYPE].value)
+        )
 
-        self._maybe_split_leaf_for_swa_lock(node)
-
-    def _maybe_split_leaf_for_swa_lock(self, leaf: UnifiedTreeNode) -> None:
-        """Cap a fresh SWA leaf at one page-aligned window so locking it pins
-        only one window of SWA pool, not the whole (long chunked-prefill) leaf.
+    def _maybe_split_leaf_for_swa_lock(
+        self, leaf: UnifiedTreeNode
+    ) -> Optional[UnifiedTreeNode]:
+        """Cap a fresh in-window SWA leaf at one page-aligned window so locking it pins
+        only one window of SWA pool, not the whole (long chunked-prefill) leaf; return
+        the split-off parent (older window) or None. The SWA value is stamped later, so
+        this runs on the tombstone leaf.
         """
         ct = self.component_type
         cd = leaf.component_data[ct]
-        if leaf is self.tree_core.root_node or cd.value is None or cd.lock_ref > 0:
-            return
+        if leaf is self.tree_core.root_node or cd.lock_ref > 0:
+            return None
 
         page_size = self.tree_core.page_size
         # Smallest page-aligned size that still covers the sliding window.
         tail_size = (self.sliding_window_size + page_size - 1) // page_size * page_size
         leaf_len = len(leaf.key)
         if leaf_len <= tail_size:
-            return
+            return None
         split_at = leaf_len - tail_size
         if page_size > 1 and (split_at % page_size != 0 or leaf_len % page_size != 0):
-            return
+            return None
 
-        _, action = self.tree_core._split_node(leaf.key, leaf, split_at)
+        new_parent, action = self.tree_core._split_node(leaf.key, leaf, split_at)
         assert action is None, "fresh SWA leaf cannot be write-through-pending"
+        return new_parent
 
     def redistribute_on_node_split(
         self, new_parent: UnifiedTreeNode, child: UnifiedTreeNode
