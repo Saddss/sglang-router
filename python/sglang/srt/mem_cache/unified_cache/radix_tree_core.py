@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import sys
 from array import array
-from typing import TYPE_CHECKING, Any, Optional, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Sequence
 
 import torch
 
@@ -76,6 +76,16 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 
 logger = logging.getLogger(__name__)
+
+
+class StorageBackupSpec(NamedTuple):
+    """A node's device->storage backup spec, gathered tree-side."""
+
+    host_value: torch.Tensor
+    token_ids: array
+    hash_value: list[str]
+    prefix_keys: Optional[list[str]]
+    comp_xfers: dict[ComponentType, list[PoolTransfer]]
 
 
 class UnifiedTreeNode:
@@ -872,6 +882,15 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         node = self.node_by_id(node_id)
         node.write_through_pending_id = node_id
 
+    def finish_write_through(self, node_ids: list[NodeId], ack_id: int) -> None:
+        """Clear the write-through-pending mark (when it matches ack_id) and record the
+        host store event for each acked node."""
+        for node_id in node_ids:
+            node = self.node_by_id(node_id)
+            if node.write_through_pending_id == ack_id:
+                node.write_through_pending_id = None
+            self._record_store_event(node, medium=StorageMedium.CPU)
+
     def commit_backup(
         self,
         node_id: NodeId,
@@ -1043,6 +1062,33 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             if t:
                 comp_xfers[comp.component_type] = t
         return device_value, comp_xfers
+
+    def build_storage_backup_spec(
+        self, node_id: NodeId, pass_prefix_keys: bool
+    ) -> Optional[StorageBackupSpec]:
+        """Gather a node's device->storage backup spec; None if the node is not backuped."""
+        node = self.node_by_id(node_id)
+        if not node.backuped:
+            return None
+        prefix_keys = None
+        if pass_prefix_keys:
+            prefix_keys = node.get_prefix_hash_values(node.parent)
+        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
+        for comp in self._components_tuple:
+            if comp.component_type == BASE_COMPONENT_TYPE:
+                continue
+            transfers = comp.build_hicache_transfers(
+                node, CacheTransferPhase.BACKUP_STORAGE
+            )
+            if transfers:
+                comp_xfers[comp.component_type] = transfers
+        return StorageBackupSpec(
+            host_value=node.component_data[BASE_COMPONENT_TYPE].host_value,
+            token_ids=node.key.token_ids,
+            hash_value=node.hash_value,
+            prefix_keys=prefix_keys,
+            comp_xfers=comp_xfers,
+        )
 
     def sanity_check(
         self,

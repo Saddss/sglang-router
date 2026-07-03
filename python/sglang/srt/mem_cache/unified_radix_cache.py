@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Iterator, NamedTuple, Optional, TypeVar
 
 import torch
 
-from sglang.srt.disaggregation.kv_events import StorageMedium
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -880,18 +879,14 @@ class UnifiedRadixCache(BasePrefixCache):
         lock_node_id, lock_params, publish_node_ids = self.ongoing_write_through.pop(
             ack_id
         )
-        publish_nodes = [self.resolve_node_handle(nid) for nid in publish_node_ids]
-        for node in publish_nodes:
-            if node.write_through_pending_id == ack_id:
-                node.write_through_pending_id = None
-            self.tree_core._record_store_event(node, medium=StorageMedium.CPU)
+        self.tree_core.finish_write_through(publish_node_ids, ack_id)
         if lock_params is not None:
             self.dec_lock_ref(lock_node_id, lock_params)
         if self.enable_storage:
             # Back up each fragment: after a split, lock_node only holds the
             # suffix; the prefix fragment must be persisted as well.
-            for node in publish_nodes:
-                self.write_backup_storage(node)
+            for node_id in publish_node_ids:
+                self.write_backup_storage(node_id)
 
     def _load_back(
         self,
@@ -1053,50 +1048,36 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         return transfers
 
-    def write_backup_storage(self, node: UnifiedTreeNode) -> None:
-        if (
-            not self.enable_storage
-            or self.cache_controller is None
-            or not node.backuped
-        ):
+    def write_backup_storage(self, node_id: NodeId) -> None:
+        if not self.enable_storage or self.cache_controller is None:
             return
-
-        prefix_keys = None
-        if self.hicache_storage_pass_prefix_keys:
-            prefix_keys = node.get_prefix_hash_values(node.parent)
-
-        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
-        for comp in self.tree_core._components_tuple:
-            if comp.component_type == BASE_COMPONENT_TYPE:
-                continue
-            transfers = comp.build_hicache_transfers(
-                node,
-                CacheTransferPhase.BACKUP_STORAGE,
-            )
-            if transfers:
-                comp_xfers[comp.component_type] = transfers
+        spec = self.tree_core.build_storage_backup_spec(
+            node_id, self.hicache_storage_pass_prefix_keys
+        )
+        if spec is None:
+            return
 
         kv_xfer = PoolTransfer(
             name=PoolName.KV,
-            host_indices=node.component_data[BASE_COMPONENT_TYPE].host_value,
-            keys=node.hash_value,
+            host_indices=spec.host_value,
+            keys=spec.hash_value,
         )
         sidecar_xfers = self._build_sidecar_transfers(
-            CacheTransferPhase.BACKUP_STORAGE, kv_xfer, comp_xfers
+            CacheTransferPhase.BACKUP_STORAGE, kv_xfer, spec.comp_xfers
         )
-        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
+        aux_xfers = [x for xfers in spec.comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
 
         operation_id = self.cache_controller.write_storage(
-            node.component_data[BASE_COMPONENT_TYPE].host_value,
-            node.key.token_ids,
-            node.hash_value,
-            prefix_keys,
+            spec.host_value,
+            spec.token_ids,
+            spec.hash_value,
+            spec.prefix_keys,
             extra_pools=aux_xfers or None,
         )
         self.ongoing_backup[operation_id] = (
-            node.id,
-            self.inc_host_lock_ref(node.id).to_dec_params(),
+            node_id,
+            self.inc_host_lock_ref(node_id).to_dec_params(),
         )
 
     def prefetch_from_storage(

@@ -28,7 +28,10 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.hicache_storage import PoolTransfer, PoolTransferResult
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.mem_cache.unified_cache.cache_action import CacheAction
-    from sglang.srt.mem_cache.unified_cache.radix_tree_core import UnifiedTreeNode
+    from sglang.srt.mem_cache.unified_cache.radix_tree_core import (
+        StorageBackupSpec,
+        UnifiedTreeNode,
+    )
     from sglang.srt.mem_cache.unified_cache_components import (
         CacheTransferPhase,
         ComponentType,
@@ -193,6 +196,12 @@ class RadixTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
+    def finish_write_through(self, node_ids: list[NodeId], ack_id: int) -> None:
+        """Clear the write-through-pending mark (when it matches ack_id) and record the
+        host store event for each acked node."""
+        ...
+
+    @abstractmethod
     def commit_backup(
         self,
         node_id: NodeId,
@@ -212,6 +221,13 @@ class RadixTreeCoreInterface(ABC):
         self, node_id: NodeId
     ) -> tuple[torch.Tensor, dict[ComponentType, list[PoolTransfer]]]:
         """Read a node's device->host backup spec (device value + transfers) now."""
+        ...
+
+    @abstractmethod
+    def build_storage_backup_spec(
+        self, node_id: NodeId, pass_prefix_keys: bool
+    ) -> Optional[StorageBackupSpec]:
+        """Gather a node's device->storage backup spec; None if not backuped."""
         ...
 
     @abstractmethod

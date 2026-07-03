@@ -615,7 +615,7 @@ class TestUnifiedRadixCacheKVEvents(CustomTestCase):
             tree.writing_check(write_back=True)
         self.assertEqual(
             [
-                list(call.args[0].key.token_ids)
+                list(tree.resolve_node_handle(call.args[0]).key.token_ids)
                 for call in backup_storage.call_args_list
             ],
             [[1, 2], [3, 4]],
@@ -2511,7 +2511,7 @@ class UnifiedRadixCacheSuite:
     def _write_path_to_l3(self, tree, node):
         """Offload every node on root->node path from host to L3 storage."""
         for n in self._path_chain(tree, node):
-            tree.write_backup_storage(n)
+            tree.write_backup_storage(n.id)
 
     def _flush_l3_backups(self, tree, timeout: float = 10.0):
         """Wait for backup threads to finish, then drain acks (release locks)."""
