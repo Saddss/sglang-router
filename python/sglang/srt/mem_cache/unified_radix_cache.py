@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.common import free_swa_out_of_window_slots
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -206,18 +207,17 @@ class UnifiedRadixCache(BasePrefixCache):
         if not waited and self.tp_world_size > 1:
             torch.distributed.barrier(group=self.tp_group)
 
-    def _reap_completed_async_work(self):
+    def _drain_async_work(self):
         """
-        Poll outstanding async work and reap completed ones.
+        Block until all outstanding async sends are consumed, then clear.
 
-        Must be called in the scheduler thread.
+        Called at the start of each event round, so work_list holds the sends
+        accumulated since the last round. This bounds it and applies
+        backpressure when a downstream PP rank lags. Scheduler thread only.
         """
-        count = 0
-        while count < len(self.work_list) and self.work_list[count].is_completed():
-            count += 1
-        if count > 0:
-            logger.debug(f"Reap {count} completed async work")
-            self.work_list = self.work_list[count:]
+        for work in self.work_list:
+            work.wait()
+        self.work_list.clear()
 
     def _all_reduce(self, data: torch.Tensor, tp_reduce_op: torch.distributed.ReduceOp):
         """
@@ -459,6 +459,14 @@ class UnifiedRadixCache(BasePrefixCache):
             mamba_num_evicted=tracker.get(ComponentType.MAMBA, 0),
         )
 
+    @property
+    def is_write_back(self) -> bool:
+        """True when the hierarchical cache uses the write_back policy."""
+        return (
+            self.cache_controller is not None
+            and self.cache_controller.write_policy == "write_back"
+        )
+
     def inc_lock_ref(self, node_id: NodeId) -> IncLockRefResult:
         result = self.session.try_inc_lock_ref(node_id)
         if result is not None:
@@ -613,10 +621,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 effective_cache_len = min(effective_cache_len, cl)
 
         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
-            for comp in self.tree_core._components_tuple:
-                comp.free_out_of_window_slots(
-                    req, effective_cache_len - 1, insert_params
-                )
+            self._free_swa_out_of_window_slots(
+                req, effective_cache_len - 1, insert_params
+            )
 
         if effective_cache_len <= 0:
             req.prefix_indices = kv_indices_orig.to(dtype=torch.int64, copy=True)
@@ -681,6 +688,23 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_result=result,
                 insert_params=insert_params,
             )
+
+    def _free_swa_out_of_window_slots(
+        self, req: Req, pre_len: int, insert_params: InsertParams
+    ) -> None:
+        """Release a request's SWA slots that fell outside the sliding window."""
+        if not self.is_swa_enabled:
+            return
+        if self.sliding_window_size is not None:
+            free_swa_out_of_window_slots(
+                req,
+                pre_len,
+                sliding_window_size=self.sliding_window_size,
+                page_size=self.page_size,
+                req_to_token_pool=self.req_to_token_pool,
+                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            )
+        insert_params.swa_evicted_seqlen = req.swa_evicted_seqlen
 
     # ---- Internal Helpers ----
 
@@ -1164,10 +1188,32 @@ class UnifiedRadixCache(BasePrefixCache):
             is_bigram=self.tree_core.is_eagle,
         ).page_aligned(self.page_size)
         prefetch_length = len(prefetch_key)
-        if (
-            prefetch_length < self.prefetch_threshold
-            or self.cache_controller.prefetch_rate_limited()
-        ):
+        if prefetch_length == 0:
+            # fully served by L1/L2 (or sub-page residual) -> not an L3 attempt
+            return
+        # Total request tokens, for the L3 cache-miss-rate metrics.
+        total_tokens = len(new_input_tokens)
+        anchor = last_host_node
+        while anchor is not self.root_node:
+            total_tokens += len(anchor.key)
+            anchor = anchor.parent
+        # every candidate with real L3 demand counts as an attempt
+        self.cache_controller.prefetch_attempts += 1
+        if prefetch_length < self.prefetch_threshold:
+            # declined: matched suffix shorter than the prefetch threshold
+            self.cache_controller.prefetch_declined_too_short += 1
+            self.cache_controller.record_prefetch_detail(
+                total_tokens, prefetch_length, {"length": prefetch_length}
+            )
+            return
+        if self.cache_controller.prefetch_rate_limited():
+            # declined: prefetch host-memory budget full
+            self.cache_controller.prefetch_declined_rate_limited += 1
+            self.cache_controller.record_prefetch_detail(
+                total_tokens,
+                prefetch_length,
+                {"capacity": prefetch_length},
+            )
             return
 
         anchor_lock_params = self.inc_host_lock_ref(last_host_node.id).to_dec_params()
@@ -1237,6 +1283,9 @@ class UnifiedRadixCache(BasePrefixCache):
             prefix_keys,
             extra_pools=aux_xfers or None,
         )
+        # Stamp the request total on the op for the L3 miss-rate metric
+        # (read by the controller's prefetch thread).
+        operation.prompt_len = total_tokens
         self.ongoing_prefetch[req_id] = _OngoingPrefetch(
             last_host_node.id,
             prefetch_key,
@@ -1756,14 +1805,19 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
+        # Reap the previous round's PP-sync sends before issuing new ones.
+        self._drain_async_work()
         self.writing_check()
         self.loading_check()
         if self.enable_storage:
             self.drain_storage_control_queues()
-        self._reap_completed_async_work()
+            self.cache_controller.maybe_log_prefetch_stats()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             self.storage_metrics_collector.log_storage_metrics(
                 self.cache_controller.storage_backend.get_stats()
+            )
+            self.storage_metrics_collector.log_prefetch_stats(
+                self.cache_controller.prefetch_stats_snapshot()
             )
 
     def flush_write_through_acks(self) -> None:
