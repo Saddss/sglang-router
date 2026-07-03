@@ -36,7 +36,6 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
-    BackupKVSpec,
     CacheAction,
     FreeComponentDeviceKV,
     FreeComponentHostKV,
@@ -875,7 +874,8 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> int:
         """Run a backup action top-down, stopping at the first failed backup."""
         written = 0
-        for node_id, device_value, comp_xfers in action.specs:
+        for node_id in action.node_ids:
+            device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
             sidecar_xfers = self._build_backup_sidecar(device_value, comp_xfers)
             host_indices = self._execute_kv_backup(
                 node_id, device_value, comp_xfers, sidecar_xfers

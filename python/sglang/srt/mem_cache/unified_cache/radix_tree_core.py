@@ -40,7 +40,6 @@ from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
-    BackupKVSpec,
     CacheAction,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
@@ -968,7 +967,6 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         self, node: UnifiedTreeNode, write_back: bool = False
     ) -> BackupKV:
         """Build the backup action for a node and its unbacked ancestors."""
-        # Backup invariant (write-through): parent must be backuped first.
         chain = [node]
         if not write_back:
             ancestor = node.parent
@@ -979,11 +977,13 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
             ):
                 chain.append(ancestor)
                 ancestor = ancestor.parent
-        specs = []
-        for target in reversed(chain):  # ancestors first
-            device_value, comp_xfers = self._build_backup_spec(target)
-            specs.append(BackupKVSpec(target.id, device_value, comp_xfers))
-        return BackupKV(specs)
+            # write_through: Ancestors first to preserve backup invariant
+            chain.reverse()
+        return BackupKV([target.id for target in chain])
+
+    def build_backup_spec(self, node_id: NodeId):
+        """Read a node's device->host backup spec (device value + component transfers) now."""
+        return self._build_backup_spec(self.node_by_id(node_id))
 
     def _build_backup_spec(self, node: UnifiedTreeNode):
         """Gather device value backup spec."""

@@ -4599,6 +4599,38 @@ class UnifiedRadixCacheSuite:
 
         tree.sanity_check()
 
+    def test_build_backup_kv_action_orders_ancestors_first(self):
+        """write-through backs up unbacked ancestors parent-first; write-back only the leaf."""
+        if self.cfg.has_swa:
+            self.skipTest("SWA boundary splits deepen the chain non-deterministically")
+        tree, allocator, req_to_token_pool = self._build_hicache_fixture()
+
+        top_seq = self._make_seq(1, 1)
+        mid_seq = top_seq + self._make_seq(1000, 1)
+        leaf_seq = mid_seq + self._make_seq(2000, 1)
+        self._insert(tree, allocator, req_to_token_pool, top_seq)
+        self._insert(tree, allocator, req_to_token_pool, mid_seq)
+        self._insert(tree, allocator, req_to_token_pool, leaf_seq)
+
+        m = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", leaf_seq))))
+        leaf = tree.resolve_node_handle(m.last_device_node)
+        mid = leaf.parent
+        top = mid.parent
+        self.assertIsNot(top, tree.root_node)
+        self.assertFalse(leaf.backuped)
+        self.assertFalse(mid.backuped)
+        self.assertFalse(top.backuped)
+
+        # write-through: every unbacked ancestor, top-most first, child last
+        write_through = tree.tree_core._build_backup_kv_action(leaf, write_back=False)
+        self.assertEqual(write_through.node_ids, [top.id, mid.id, leaf.id])
+
+        # write-back: only the eviction victim, even with unbacked ancestors
+        write_back = tree.tree_core._build_backup_kv_action(leaf, write_back=True)
+        self.assertEqual(write_back.node_ids, [leaf.id])
+
+        tree.sanity_check()
+
 
 class UnifiedLRUListBoundedRefreshTest(CustomTestCase):
 

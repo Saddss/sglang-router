@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, NamedTuple
 if TYPE_CHECKING:
     import torch
 
-    from sglang.srt.mem_cache.hicache_storage import PoolTransfer
     from sglang.srt.mem_cache.unified_cache.radix_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_cache_components import ComponentType
 
@@ -48,19 +47,11 @@ class FreeComponentHostKV(NamedTuple):
     component_type: ComponentType
 
 
-class BackupKVSpec(NamedTuple):
-    """One node's device->host backup transfer spec."""
-
-    node_id: NodeId
-    device_value: torch.Tensor
-    comp_xfers: dict[ComponentType, list[PoolTransfer]]
-
-
 class BackupKV(NamedTuple):
-    """Back up a node and its unbacked ancestors from device to host
-    (write-through or write-back eviction)."""
+    """Back up node_ids device->host in order, stopping at the first failure; the caller
+    orders them parent-before-child for write-through and child-first for write-back."""
 
-    specs: list[BackupKVSpec]
+    node_ids: list[NodeId]
 
 
 class SwaRemapping(NamedTuple):
