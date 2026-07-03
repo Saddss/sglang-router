@@ -1242,7 +1242,7 @@ class ServerArgs:
     ] = 32
     asr_disable_input_slicing: A[
         bool,
-        "Force the realtime ASR WebSocket path to use cumulative inference (re-send the whole accumulated buffer every chunk) even for adapters that opt into input slicing. Default off (slicing enabled per adapter). Primarily for local A/B checks of the sliced vs cumulative path.",
+        "Disable the realtime ASR WebSocket input-slicing path for adapters that support it, forcing cumulative inference (re-send the whole accumulated buffer every chunk). Slicing is ON by default: after the adapter's min_audio_sec gate, long sessions feed a bounded tail slice instead of the full buffer, which bounds prefill/memory. Short and mid-length utterances stay cumulative because they never cross the gate. Set this flag for A/B testing or when you want the cumulative path unconditionally.",
     ] = False
     preferred_sampling_params: A[
         Optional[str],
