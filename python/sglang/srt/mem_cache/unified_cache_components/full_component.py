@@ -35,8 +35,8 @@ if TYPE_CHECKING:
 class FullComponent(TreeComponent):
     component_type = ComponentType.FULL
 
-    def __init__(self, cache, params):
-        super().__init__(cache, params)
+    def __init__(self, tree_core, params):
+        super().__init__(tree_core, params)
         # HiCache state: set to host KV pool when HiCache enabled
         self._full_kv_pool_host = None
 

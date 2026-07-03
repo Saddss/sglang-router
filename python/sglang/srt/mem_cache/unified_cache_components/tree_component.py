@@ -19,14 +19,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer, PoolTransferResult
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.unified_cache.cache_action import CacheAction
-    from sglang.srt.mem_cache.unified_radix_cache import (
-        NodeId,
-        UnifiedRadixCache,
-        UnifiedTreeNode,
-    )
+    from sglang.srt.mem_cache.unified_cache.radix_tree_core import RadixTreeCore
+    from sglang.srt.mem_cache.unified_radix_cache import NodeId, UnifiedTreeNode
 
 
 class ComponentType(int, Enum):
@@ -105,9 +101,8 @@ def next_component_uuid() -> int:
 
 
 class TreeComponent(ABC):
-    def __init__(self, cache: UnifiedRadixCache, params: CacheInitParams):
-        self.cache = cache
-        self.tree_core = cache.tree_core
+    def __init__(self, tree_core: RadixTreeCore, params: CacheInitParams):
+        self.tree_core = tree_core
         self.is_evict_device_ongoing = False
 
     # Subclasses MUST set this as a class attribute (not @property)
@@ -385,40 +380,6 @@ class TreeComponent(ABC):
 
         When ``lock_host`` is True, the inverse host-side semantics apply."""
         ...
-
-    def prepare_for_caching_req(
-        self,
-        req: Req,
-        insert_params: InsertParams,
-        token_ids_len: int,
-        is_finished: bool,
-    ) -> Optional[int]:
-        """Prepare component-specific data before insert, fill component
-        fields in insert_params, return effective cache_len.
-        Return None for no truncation opinion (use full length);
-        return int >= 0 for effective cache length.
-        - Full: no-op, returns None.
-        - SWA: sets insert_params.swa_evicted_seqlen on finished; returns None.
-        - Mamba: prepares mamba_value (finished from ping-pong buffer,
-          unfinished fork from req); returns mamba_last_track_seqlen."""
-        return None
-
-    def cleanup_after_caching_req(
-        self,
-        req: Req,
-        is_finished: bool,
-        insert_result: Optional[InsertResult] = None,
-        insert_params: Optional[InsertParams] = None,
-    ) -> None:
-        """Post-cache cleanup for component-specific resources.
-
-        ``is_finished`` — whether the request has finished generation.
-        True means the request is complete and its resources can be released;
-        ``insert_result`` is None when insert was skipped (cache disabled
-        or effective_cache_len <= 0); treat as "no insert happened".
-        ``insert_params`` is None only on the disabled path; on early-return
-        paths it is still provided so components can free their resources."""
-        pass
 
     # ---- HiCache Hooks ----
 

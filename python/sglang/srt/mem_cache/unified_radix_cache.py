@@ -48,6 +48,9 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
 
 # UnifiedTreeNode / UnifiedLRUList / COMPONENT_REGISTRY live on the tree core;
 # re-exported here because other modules and tests import them from this module.
+from sglang.srt.mem_cache.unified_cache.controller.radix_controller import (
+    RadixController,
+)
 from sglang.srt.mem_cache.unified_cache.radix_tree_core import (  # noqa: F401
     COMPONENT_REGISTRY,
     NodeId,
@@ -124,19 +127,17 @@ class UnifiedRadixCache(BasePrefixCache):
         self.storage_metrics_collector: Optional[StorageMetricsCollector] = None
         self.extra_metric_labels = None
 
-        self.req_to_token_pool = params.req_to_token_pool
-        self.token_to_kv_pool_allocator = params.token_to_kv_pool_allocator
+        # The Controller owns orchestration-level state (the memory pools, and
+        # more as the split proceeds) and the controller-side components; the
+        # facade re-exposes its public resources via the delegating properties
+        # below.
+        self.controller = RadixController(self, params)
 
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
-        # evictable leaves, components). The Controller builds the component
-        # drivers (against itself as their ``self.cache``) and hands them to the tree.
+        # evictable leaves, components) and builds its own component drivers.
         # TODO(Jialin): make the TreeCore configurable so an alternative
         # implementation (e.g. a Rust TreeCore) can be swapped in.
         self.tree_core = RadixTreeCore(params)
-        # TODO(Jialin): once TreeComponent no longer depends on UnifiedRadixCache
-        # directly, the TreeCore builds its own components -- drop both
-        # _build_components and set_components here.
-        self.tree_core.set_components(self._build_components(params))
         # Whether SWA is enabled.
         self.is_swa_enabled = ComponentType.SWA in params.tree_components
 
@@ -172,23 +173,6 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.reset()
         logger.info(f"Init Unified RadixTree with components {self.tree_components}")
-
-    def _build_components(
-        self, params: CacheInitParams
-    ) -> dict[ComponentType, TreeComponent]:
-        """Build the per-component drivers, pointing each at this Controller as
-        its ``self.cache`` so it reads tree state through the proxies below and
-        the two pools natively."""
-        component_registry = COMPONENT_REGISTRY
-        if params.component_registry_override:
-            component_registry = {
-                **COMPONENT_REGISTRY,
-                **params.component_registry_override,
-            }
-        return {
-            ct: component_registry[ct](self, params)
-            for ct in self.tree_core.tree_components
-        }
 
     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
         reduced = False
@@ -523,8 +507,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 req.req_pool_idx, :kv_committed_len
             ]
             self.token_to_kv_pool_allocator.free(kv_indices)
-            for comp in self.tree_core._components_tuple:
-                comp.cleanup_after_caching_req(req, is_finished=True)
+            self.controller.cleanup_after_caching_req(req, is_finished=True)
             return
 
         token_ids = (req.origin_input_ids + req.output_ids)[:kv_committed_len]
@@ -542,16 +525,9 @@ class UnifiedRadixCache(BasePrefixCache):
             )
 
             # components prepare insert data + return effective cache_len
-            effective_cache_len = len(token_ids)
-            for comp in self.tree_core._components_tuple:
-                cl = comp.prepare_for_caching_req(
-                    req=req,
-                    insert_params=insert_params,
-                    token_ids_len=len(token_ids),
-                    is_finished=True,
-                )
-                if cl is not None:
-                    effective_cache_len = min(effective_cache_len, cl)
+            effective_cache_len = self.controller.prepare_for_caching_req(
+                req, insert_params, len(token_ids), is_finished=True
+            )
 
             # Truncate if needed
             if effective_cache_len < len(token_ids):
@@ -582,10 +558,9 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         # cleanup
-        for comp in self.tree_core._components_tuple:
-            comp.cleanup_after_caching_req(
-                req, is_finished=True, insert_result=result, insert_params=insert_params
-            )
+        self.controller.cleanup_after_caching_req(
+            req, is_finished=True, insert_result=result, insert_params=insert_params
+        )
 
     def cache_unfinished_req(self, req: Req, chunked: bool = False, **kwargs) -> None:
         if self.session.try_cache_unfinished_req(req, chunked=chunked, **kwargs):
@@ -610,16 +585,9 @@ class UnifiedRadixCache(BasePrefixCache):
             chunked=chunked,
             priority=getattr(req, "priority", 0) or 0,
         )
-        effective_cache_len = len(token_ids)
-        for comp in self.tree_core._components_tuple:
-            cl = comp.prepare_for_caching_req(
-                req=req,
-                insert_params=insert_params,
-                token_ids_len=len(token_ids),
-                is_finished=False,
-            )
-            if cl is not None:
-                effective_cache_len = min(effective_cache_len, cl)
+        effective_cache_len = self.controller.prepare_for_caching_req(
+            req, insert_params, len(token_ids), is_finished=False
+        )
 
         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
             self._free_swa_out_of_window_slots(
@@ -628,10 +596,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if effective_cache_len <= 0:
             req.prefix_indices = kv_indices_orig.to(dtype=torch.int64, copy=True)
-            for comp in self.tree_core._components_tuple:
-                comp.cleanup_after_caching_req(
-                    req, is_finished=False, insert_params=insert_params
-                )
+            self.controller.cleanup_after_caching_req(
+                req, is_finished=False, insert_params=insert_params
+            )
             return
 
         kv_indices = kv_indices_orig[:effective_cache_len]
@@ -682,13 +649,9 @@ class UnifiedRadixCache(BasePrefixCache):
         req.swa_uuid_for_lock = lock_result.swa_uuid_for_lock
 
         # cleanup
-        for comp in self.tree_core._components_tuple:
-            comp.cleanup_after_caching_req(
-                req,
-                is_finished=False,
-                insert_result=result,
-                insert_params=insert_params,
-            )
+        self.controller.cleanup_after_caching_req(
+            req, is_finished=False, insert_result=result, insert_params=insert_params
+        )
 
     def _free_swa_out_of_window_slots(
         self, req: Req, pre_len: int, insert_params: InsertParams
@@ -1975,10 +1938,23 @@ class UnifiedRadixCache(BasePrefixCache):
     def pretty_print(self) -> None:
         self.tree_core.pretty_print()
 
-    # ---- TreeCore state proxies ----
-    # Temporary proxies: TreeComponent still accesses UnifiedRadixCache directly
-    # via ``self.cache``, so all proxies are removed after the split migration.
-    # TODO(Jialin): drop this block once TreeComponent references the TreeCore directly.
+    # ---- Controller state (public resources delegated to the Controller) ----
+    # req_to_token_pool / token_to_kv_pool_allocator are the BasePrefixCache
+    # public surface (read generically off any cache); the storage lives on the
+    # Controller. Read-only: nothing reassigns these on a cache after init.
+
+    @property
+    def req_to_token_pool(self):
+        return self.controller.req_to_token_pool
+
+    @property
+    def token_to_kv_pool_allocator(self):
+        return self.controller.token_to_kv_pool_allocator
+
+    # ---- TreeCore state delegation ----
+    # The facade re-exposes tree-owned config/state (page_size, enable_storage,
+    # ...) by delegating to the TreeCore, so its own coordination methods and
+    # external callers read them off the cache.
 
     # ``page_size`` keeps a setter: StreamingSession forwards assignment onto its
     # inner cache (the PrefixCacheTrait surface).

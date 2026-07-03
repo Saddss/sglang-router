@@ -24,6 +24,7 @@ from sglang.srt.hardware_backend.mlx.kv_cache.attention_wrapper import (
 )
 from sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state import (
     MlxAuxiliaryStateComponent,
+    MlxAuxiliaryStateControllerComponent,
     MlxAuxiliaryStatePool,
     MlxAuxiliaryStateReqToTokenPool,
 )
@@ -49,6 +50,7 @@ __all__ = [
     "MLXAttentionWrapper",
     "MlxAttentionKVPool",
     "MlxAuxiliaryStateComponent",
+    "MlxAuxiliaryStateControllerComponent",
     "MlxAuxiliaryStatePool",
     "MlxAuxiliaryStateReqToTokenPool",
     "MlxModelCacheLayout",

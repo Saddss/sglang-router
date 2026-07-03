@@ -8,6 +8,9 @@ import torch
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+    from sglang.srt.mem_cache.unified_cache.controller.base_component import (
+        BaseControllerComponent,
+    )
     from sglang.srt.mem_cache.unified_cache_components import ComponentType
     from sglang.srt.mem_cache.unified_cache_components.tree_component import (
         TreeComponent,
@@ -53,3 +56,6 @@ class CacheInitParams:
     component_registry_override: Optional[dict[ComponentType, type[TreeComponent]]] = (
         None
     )
+    controller_component_registry_override: Optional[
+        dict[ComponentType, type[BaseControllerComponent]]
+    ] = None

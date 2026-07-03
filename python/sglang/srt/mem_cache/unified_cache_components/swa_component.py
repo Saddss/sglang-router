@@ -39,11 +39,8 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.unified_cache.cache_action import CacheAction
-    from sglang.srt.mem_cache.unified_radix_cache import (
-        NodeId,
-        UnifiedRadixCache,
-        UnifiedTreeNode,
-    )
+    from sglang.srt.mem_cache.unified_cache.radix_tree_core import RadixTreeCore
+    from sglang.srt.mem_cache.unified_radix_cache import NodeId, UnifiedTreeNode
 
 
 class SWAComponent(TreeComponent):
@@ -56,13 +53,13 @@ class SWAComponent(TreeComponent):
     value stays intact.
     """
 
-    def __init__(self, cache: UnifiedRadixCache, params: CacheInitParams):
+    def __init__(self, tree_core: RadixTreeCore, params: CacheInitParams):
         from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 
         assert isinstance(
-            cache.token_to_kv_pool_allocator, SWATokenToKVPoolAllocator
-        ), f"SWAComponent requires SWATokenToKVPoolAllocator, got {type(cache.token_to_kv_pool_allocator)}"
-        super().__init__(cache, params)
+            params.token_to_kv_pool_allocator, SWATokenToKVPoolAllocator
+        ), f"SWAComponent requires SWATokenToKVPoolAllocator, got {type(params.token_to_kv_pool_allocator)}"
+        super().__init__(tree_core, params)
         self.sliding_window_size = params.sliding_window_size
         # HiCache state: set to host SWA pool when HiCache enabled
         self._swa_kv_pool_host = None
@@ -601,17 +598,6 @@ class SWAComponent(TreeComponent):
             if swa_uuid_for_lock and cd.metadata.get("uuid") == swa_uuid_for_lock:
                 break
             cur = cur.parent
-
-    def prepare_for_caching_req(
-        self,
-        req: Req,
-        insert_params: InsertParams,
-        token_ids_len: int,
-        is_finished: bool,
-    ) -> Optional[int]:
-        if is_finished:
-            insert_params.swa_evicted_seqlen = req.swa_evicted_seqlen
-        return None
 
     # ---- HiCache Hooks ----
 

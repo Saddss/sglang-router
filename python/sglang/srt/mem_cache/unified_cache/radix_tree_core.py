@@ -6,9 +6,8 @@ evictable device/host leaf sets, and the empty match result -- plus ``reset()``.
 It also defines the tree's building blocks (``UnifiedTreeNode``,
 ``UnifiedLRUList``, ``COMPONENT_REGISTRY``).
 
-The component drivers are owned by the tree (``self.components``) but built by
-the Controller and handed back through ``set_components``; the tree never
-references the Controller.
+The component drivers are owned and built by the tree (``self.components`` via
+``_build_components``); the tree never references the Controller.
 
 TODO(Jialin): the tree *operations* (match_prefix, insert, evict, the locks,
 load_back, the size accessors, sanity_check, ...) still live on
@@ -304,22 +303,32 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         else:
             self.device = torch.device("cpu")
 
-        # ``tree_components`` is config; the component drivers are built by the
-        # Controller and handed in via ``set_components`` after this __init__.
         assert params.tree_components is not None
         self.tree_components = tuple(params.tree_components)
-        self.components: dict[ComponentType, TreeComponent] = {}
-        self._components_tuple: tuple[TreeComponent, ...] = ()
 
         self.enable_kv_cache_events = params.enable_kv_cache_events
         self.kv_event_queue = []
 
         self.reset()
 
-    def set_components(self, components: dict[ComponentType, TreeComponent]) -> None:
-        """Install the component drivers built by the Controller."""
-        self.components = components
-        self._components_tuple = tuple(components.values())
+        self.components: dict[ComponentType, TreeComponent] = self._build_components(
+            params
+        )
+        self._components_tuple: tuple[TreeComponent, ...] = tuple(
+            self.components.values()
+        )
+
+    def _build_components(
+        self, params: CacheInitParams
+    ) -> dict[ComponentType, TreeComponent]:
+        """Build the per-component drivers, pointing each at this TreeCore."""
+        component_registry = COMPONENT_REGISTRY
+        if params.component_registry_override:
+            component_registry = {
+                **COMPONENT_REGISTRY,
+                **params.component_registry_override,
+            }
+        return {ct: component_registry[ct](self, params) for ct in self.tree_components}
 
     @property
     def component_types(self) -> list[ComponentType]:
