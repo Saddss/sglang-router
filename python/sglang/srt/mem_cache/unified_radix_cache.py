@@ -763,63 +763,6 @@ class UnifiedRadixCache(BasePrefixCache):
         for ct, indices in device_frees.items():
             self._apply_free_component_device_kv(FreeComponentDeviceKV(indices, ct))
 
-    def _insert_helper_host(
-        self,
-        node: UnifiedTreeNode,
-        key: RadixKey,
-        host_value: torch.Tensor,
-        hash_value: list[str],
-    ) -> InsertResult:
-        total_len = len(key)
-        self.tree_core._touch_node(node)
-        if total_len == 0:
-            return InsertResult(prefix_len=0, mamba_exist=True)
-
-        child_key = key.child_key(self.page_size)
-        matched_length = 0
-        cache_actions: list[CacheAction] = []
-        while len(key) > 0 and child_key in node.children:
-            node = node.children[child_key]
-            self.tree_core._touch_node(node)
-            prefix_len = node.key.match(key, page_size=self.page_size)
-
-            key = key[prefix_len:]
-            host_value = host_value[prefix_len:]
-            hash_value = hash_value[prefix_len // self.page_size :]
-            matched_length += prefix_len
-
-            if prefix_len < len(node.key):
-                node, action = self.tree_core._split_node(node.key, node, prefix_len)
-                if action is not None:
-                    cache_actions.append(action)
-
-            if len(key):
-                child_key = key.child_key(self.page_size)
-
-        result = InsertResult(
-            prefix_len=matched_length,
-            total_len=total_len,
-            cache_actions=cache_actions,
-        )
-        if len(key) == 0:
-            if (
-                node is not self.root_node
-                and node.component_data[BASE_COMPONENT_TYPE].host_value is not None
-            ):
-                result.inserted_host_node = node.id
-            return result
-
-        new_node = self.tree_core._new_node(priority=node.priority)
-        new_node.parent = node
-        new_node.key = key
-        new_node.hash_value = hash_value
-        new_node.component_data[BASE_COMPONENT_TYPE].host_value = host_value.clone()
-        node.children[child_key] = new_node
-        self.tree_core._update_evictable_leaf_sets(new_node)
-        self.tree_core._update_evictable_leaf_sets(node)
-        result.inserted_host_node = new_node.id
-        return result
-
     def evict_host(
         self, num_tokens: int, component_type: ComponentType = BASE_COMPONENT_TYPE
     ) -> int:
@@ -1337,7 +1280,6 @@ class UnifiedRadixCache(BasePrefixCache):
             anchor_lock_params,
             comp_xfers,
         ) = self.ongoing_prefetch[req_id]
-        last_host_node = self.resolve_node_handle(last_host_node_id)
         if operation.host_indices is None:
             return True
         if not self.can_terminate_prefetch(operation):
@@ -1362,22 +1304,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 hit_pages[p] = int(packed[i].item())
 
         fetched_key = prefetch_key[:min_completed_tokens]
-        insert_result = self._insert_helper_host(
-            last_host_node,
+        insert_result = self.tree_core.insert_host(
+            last_host_node_id,
             fetched_key,
             host_indices[:min_completed_tokens],
             hash_value[: min_completed_tokens // self.page_size],
         )
 
-        for ct, xfers in comp_xfers.items():
-            self.components[ct].commit_hicache_transfer(
-                last_host_node,
-                CacheTransferPhase.PREFETCH,
-                xfers,
-                cache_actions=insert_result.cache_actions,
-                insert_result=insert_result,
-                pool_storage_result=operation.pool_storage_result,
-            )
+        self.tree_core.commit_hicache_transfers(
+            last_host_node_id,
+            CacheTransferPhase.PREFETCH,
+            comp_xfers,
+            cache_actions=insert_result.cache_actions,
+            insert_result=insert_result,
+            pool_storage_result=operation.pool_storage_result,
+        )
 
         self._apply_cache_actions(insert_result.cache_actions)
 
@@ -1387,7 +1328,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.cache_controller.append_host_mem_release(
             host_indices[min_completed_tokens:completed_tokens]
         )
-        self.dec_host_lock_ref(last_host_node.id, anchor_lock_params)
+        self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
         del self.ongoing_prefetch[req_id]
         self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
 

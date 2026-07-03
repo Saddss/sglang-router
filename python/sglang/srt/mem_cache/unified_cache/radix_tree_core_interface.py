@@ -25,9 +25,14 @@ if TYPE_CHECKING:
         MatchPrefixParams,
         MatchResult,
     )
-    from sglang.srt.mem_cache.hicache_storage import PoolTransfer
+    from sglang.srt.mem_cache.hicache_storage import PoolTransfer, PoolTransferResult
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_cache.cache_action import CacheAction
     from sglang.srt.mem_cache.unified_cache.radix_tree_core import UnifiedTreeNode
-    from sglang.srt.mem_cache.unified_cache_components import ComponentType
+    from sglang.srt.mem_cache.unified_cache_components import (
+        CacheTransferPhase,
+        ComponentType,
+    )
 
 
 class RadixTreeCoreInterface(ABC):
@@ -132,6 +137,31 @@ class RadixTreeCoreInterface(ABC):
     @abstractmethod
     def insert(self, params: InsertParams) -> InsertResult:
         """Insert device values to the tree per the provided key."""
+        ...
+
+    @abstractmethod
+    def insert_host(
+        self,
+        node_id: NodeId,
+        key: RadixKey,
+        host_value: torch.Tensor,
+        hash_value: list[str],
+    ) -> InsertResult:
+        """Insert a host-side (backuped) tree path descending from the given node."""
+        ...
+
+    @abstractmethod
+    def commit_hicache_transfers(
+        self,
+        node_id: NodeId,
+        phase: CacheTransferPhase,
+        comp_xfers: dict[ComponentType, list[PoolTransfer]],
+        *,
+        cache_actions: list[CacheAction],
+        insert_result: Optional[InsertResult] = None,
+        pool_storage_result: Optional[PoolTransferResult] = None,
+    ) -> None:
+        """Commit each component's HiCache transfers onto the node."""
         ...
 
     @abstractmethod

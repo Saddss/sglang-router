@@ -36,7 +36,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
 )
 from sglang.srt.mem_cache.events import KVCacheEventMixin
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import (
+    PoolName,
+    PoolTransfer,
+    PoolTransferResult,
+)
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -1437,6 +1441,87 @@ class RadixTreeCore(KVCacheEventMixin, RadixTreeCoreInterface):
         if backup_node is not None:
             cache_actions.append(self._build_backup_kv_action(backup_node))
         return result
+
+    def insert_host(
+        self,
+        node_id: NodeId,
+        key: RadixKey,
+        host_value: torch.Tensor,
+        hash_value: list[str],
+    ) -> InsertResult:
+        """Insert a host-side (backuped) tree path descending from the given node."""
+        node = self.node_by_id(node_id)
+        total_len = len(key)
+        self._touch_node(node)
+        if total_len == 0:
+            return InsertResult(prefix_len=0, mamba_exist=True)
+
+        child_key = key.child_key(self.page_size)
+        matched_length = 0
+        cache_actions: list[CacheAction] = []
+        while len(key) > 0 and child_key in node.children:
+            node = node.children[child_key]
+            self._touch_node(node)
+            prefix_len = node.key.match(key, page_size=self.page_size)
+
+            key = key[prefix_len:]
+            host_value = host_value[prefix_len:]
+            hash_value = hash_value[prefix_len // self.page_size :]
+            matched_length += prefix_len
+
+            if prefix_len < len(node.key):
+                node, action = self._split_node(node.key, node, prefix_len)
+                if action is not None:
+                    cache_actions.append(action)
+
+            if len(key):
+                child_key = key.child_key(self.page_size)
+
+        result = InsertResult(
+            prefix_len=matched_length,
+            total_len=total_len,
+            cache_actions=cache_actions,
+        )
+        if len(key) == 0:
+            if (
+                node is not self.root_node
+                and node.component_data[BASE_COMPONENT_TYPE].host_value is not None
+            ):
+                result.inserted_host_node = node.id
+            return result
+
+        new_node = self._new_node(priority=node.priority)
+        new_node.parent = node
+        new_node.key = key
+        new_node.hash_value = hash_value
+        new_node.component_data[BASE_COMPONENT_TYPE].host_value = host_value.clone()
+        node.children[child_key] = new_node
+        self._update_evictable_leaf_sets(new_node)
+        self._update_evictable_leaf_sets(node)
+        result.inserted_host_node = new_node.id
+        return result
+
+    def commit_hicache_transfers(
+        self,
+        node_id: NodeId,
+        phase: CacheTransferPhase,
+        comp_xfers: dict[ComponentType, list[PoolTransfer]],
+        *,
+        cache_actions: list[CacheAction],
+        insert_result: Optional[InsertResult] = None,
+        pool_storage_result: Optional[PoolTransferResult] = None,
+    ) -> None:
+        """Commit each component's HiCache transfers onto the node."""
+        node = self.node_by_id(node_id)
+        for ct, xfers in comp_xfers.items():
+            self.components[ct].commit_hicache_transfer(
+                node,
+                phase,
+                xfers,
+                cache_actions=cache_actions,
+                insert_result=insert_result,
+                pool_storage_result=pool_storage_result,
+            )
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         key = params.key
