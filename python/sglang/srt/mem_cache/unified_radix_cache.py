@@ -42,6 +42,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
     SwaRemapping,
+    SWARecover,
 )
 
 # UnifiedTreeNode / UnifiedLRUList / COMPONENT_REGISTRY live on the tree core;
@@ -732,8 +733,23 @@ class UnifiedRadixCache(BasePrefixCache):
             assert len(action.full_indices) == len(action.swa_indices)
             for full, swa in zip(action.full_indices, action.swa_indices):
                 self.token_to_kv_pool_allocator.set_full_to_swa_mapping(full, swa)
+        elif isinstance(action, SWARecover):
+            self._apply_swa_recover(action)
         else:
             raise AssertionError(f"unhandled CacheAction: {type(action).__name__}")
+
+    def _apply_swa_recover(self, action: SWARecover) -> None:
+        # Translate the new full to SWA; if the old full is locked keep it and remap
+        # it onto that SWA (freeing only the new full), else free the old full; stamp.
+        alloc = self.token_to_kv_pool_allocator
+        swa_value = alloc.translate_loc_from_full_to_swa(action.new_full)
+        if action.is_full_locked:
+            alloc.set_full_to_swa_mapping(action.old_full, swa_value)
+            alloc.full_to_swa_index_mapping[action.new_full.to(torch.int64)] = 0
+            alloc.full_attn_allocator.free(action.new_full)
+        else:
+            alloc.free(action.old_full)
+        self.tree_core.store_swa_device_value(action.node_id, swa_value)
 
     def _apply_free_component_device_kv(self, action: FreeComponentDeviceKV) -> None:
         # Free a single component's device slots.

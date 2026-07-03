@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentHostKV,
     SwaRemapping,
+    SWARecover,
 )
 from sglang.srt.mem_cache.unified_cache_components.tree_component import (
     BASE_COMPONENT_TYPE,
@@ -96,7 +97,10 @@ class SWAComponent(TreeComponent):
             case _:
                 raise ValueError(f"Unknown LRURefreshPhase: {phase}")
 
-    def _restore_device_value(self, node: UnifiedTreeNode, value: torch.Tensor) -> None:
+    def store_device_value(self, node_id: NodeId, value: torch.Tensor) -> None:
+        self._store_device_value(self.tree_core.node_by_id(node_id), value)
+
+    def _store_device_value(self, node: UnifiedTreeNode, value: torch.Tensor) -> None:
         ct = self.component_type
         node.component_data[ct].value = value
         host_lru = self.tree_core.host_lru_lists[ct]
@@ -104,19 +108,6 @@ class SWAComponent(TreeComponent):
             host_lru.remove_node(node)
         self.tree_core.lru_lists[ct].insert_mru(node)
         self.tree_core.component_evictable_size_[ct] += len(value)
-
-    def _restore_device_value_with_locked_full(
-        self,
-        node: UnifiedTreeNode,
-        full_value: torch.Tensor,
-        incoming_full_value: torch.Tensor,
-    ) -> None:
-        allocator = self.cache.token_to_kv_pool_allocator
-        swa_value = self._translate_full_to_swa(incoming_full_value)
-        allocator.set_full_to_swa_mapping(full_value, swa_value)
-        allocator.full_to_swa_index_mapping[incoming_full_value.to(torch.int64)] = 0
-        allocator.full_attn_allocator.free(incoming_full_value)
-        self._restore_device_value(node, swa_value)
 
     def create_match_validator(
         self, match_device_only: bool = False
@@ -198,39 +189,24 @@ class SWAComponent(TreeComponent):
 
         if swa_evicted_seqlen <= total_prefix_len:
             # Branch 1: entire value_slice is within SWA window — recover
-            if full_cd.lock_ref > 0:
-                self._restore_device_value_with_locked_full(
-                    node, full_cd.value, value_slice
-                )
-                return 0
-            self.cache.token_to_kv_pool_allocator.free(full_cd.value)
-            full_cd.value = value_slice.clone()
-            swa_value = self._translate_full_to_swa(full_cd.value)
-            self._restore_device_value(node, swa_value)
+            is_locked = full_cd.lock_ref > 0
+            old_full = full_cd.value
+            if not is_locked:
+                full_cd.value = value_slice.clone()
+            cache_actions.append(SWARecover(node.id, old_full, value_slice, is_locked))
             return 0
         elif swa_evicted_seqlen < total_prefix_len + prefix_len:
             # Branch 2: value_slice[start_idx:] is within SWA window — partial recover
             start_idx = swa_evicted_seqlen - total_prefix_len
-            if full_cd.lock_ref > 0:
-                _, action = self.tree_core._split_node(node.key, node, start_idx)
-                if action is not None:
-                    cache_actions.append(action)
-                full_cd = node.component_data[BASE_COMPONENT_TYPE]
-                self._restore_device_value_with_locked_full(
-                    node, full_cd.value, value_slice[start_idx:]
-                )
-                return start_idx
-            self.cache.token_to_kv_pool_allocator.free(full_cd.value[start_idx:])
+            is_locked = full_cd.lock_ref > 0
+            old_full = full_cd.value[start_idx:]
             _, action = self.tree_core._split_node(node.key, node, start_idx)
             if action is not None:
                 cache_actions.append(action)
-            node.component_data[BASE_COMPONENT_TYPE].value = value_slice[
-                start_idx:
-            ].clone()
-            swa_value = self._translate_full_to_swa(
-                node.component_data[BASE_COMPONENT_TYPE].value
-            )
-            self._restore_device_value(node, swa_value)
+            new_full = value_slice[start_idx:]
+            if not is_locked:
+                node.component_data[BASE_COMPONENT_TYPE].value = new_full.clone()
+            cache_actions.append(SWARecover(node.id, old_full, new_full, is_locked))
             return start_idx
         else:
             # Branch 3: entire value_slice is outside SWA window — not consumed
@@ -275,7 +251,7 @@ class SWAComponent(TreeComponent):
             swa_value = self._translate_full_to_swa(full_value)
         else:
             return
-        self._restore_device_value(node, swa_value)
+        self._store_device_value(node, swa_value)
 
     def commit_insert_component_data(
         self,
@@ -763,7 +739,7 @@ class SWAComponent(TreeComponent):
                 cd_full_n = n.component_data[BASE_COMPONENT_TYPE]
                 n_tokens = len(cd_n.host_value)
                 swa_chunk = device_indices[offset : offset + n_tokens].clone()
-                self._restore_device_value(n, swa_chunk)
+                self._store_device_value(n, swa_chunk)
                 assert cd_full_n.value is not None and len(cd_full_n.value) == n_tokens
                 full_chunks.append(cd_full_n.value)
                 swa_chunks.append(swa_chunk)
