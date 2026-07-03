@@ -314,4 +314,5 @@ class NPU_W4A4DynamicLinearMethod(_NPULinearMethodBase):
             pertoken_scale=dynamic_scale.flatten(),
             bias=bias,
             output_dtype=original_dtype,
+            transpose=False, # Non-quantized models work with untransposed weights 
         )
