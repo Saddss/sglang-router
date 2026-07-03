@@ -61,9 +61,6 @@ if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
     from aiter.tuned_gemm import tgemm
 
-if _is_npu:
-    from sglang.srt.hardware_backend.npu.utils import npu_format_cast
-
 
 class UnquantizedEmbeddingMethod(QuantizeMethodBase):
     """Unquantized method for embeddings."""
@@ -344,9 +341,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, MultiPlatformOp):
             layer.w13_kernel.process_weights_after_loading(layer, "w13")
             layer.w2_kernel.process_weights_after_loading(layer, "w2")
             if hasattr(layer, "dispatcher"):
-                layer.dispatcher.set_quant_config(
-                    {"dispatcher_output_dtype": "bf16"}
-                )
+                layer.dispatcher.set_quant_config({"dispatcher_output_dtype": "bf16"})
 
         return
 
