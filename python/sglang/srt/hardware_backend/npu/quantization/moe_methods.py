@@ -254,6 +254,7 @@ class NPUW4A4Int4MoEMethod(_NPUMoEMethodBase):
             expert_tokens,
             output_dtype,
             group_list_type=group_list_type,
+            transposed=True,
             **scale_args,
         )
 
@@ -358,6 +359,7 @@ class NPUW8A8Int8MoEMethod(_NPUMoEMethodBase):
             expert_tokens,
             output_dtype,
             group_list_type=group_list_type,
+            transposed=True,
             **scale_args,
         )
 
@@ -512,6 +514,7 @@ class NPUW4A8Int8MoEMethod(_NPUMoEMethodBase):
             expert_tokens,
             output_dtype,
             group_list_type=group_list_type,
+            transposed=True,
             **scale_args,
         )
 
@@ -661,6 +664,7 @@ class NPUWNA16Int4MoEMethod(_NPUMoEMethodBase):
             expert_tokens,
             output_dtype,
             group_list_type=group_list_type,
+            transposed=True,
             **scale_args,
         )
 
@@ -708,4 +712,5 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
             expert_tokens,
             output_dtype,
             group_list_type=group_list_type,
+            transposed=False,
         )
