@@ -50,9 +50,9 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentHostKV,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
-    SwaRemapping,
     SWARebuild,
     SWARecoverOnFullLocked,
+    SwaRemapping,
 )
 from sglang.srt.mem_cache.unified_cache_components.tree_component import (
     CacheTransferPhase,

@@ -40,9 +40,9 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentHostKV,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
-    SwaRemapping,
     SWARebuild,
     SWARecoverOnFullLocked,
+    SwaRemapping,
 )
 
 # UnifiedTreeNode / UnifiedLRUList / COMPONENT_REGISTRY live on the tree core;
@@ -61,7 +61,6 @@ from sglang.srt.mem_cache.unified_cache_components import (
     BASE_COMPONENT_TYPE,
     CacheTransferPhase,
     ComponentType,
-    TreeComponent,
 )
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_STORAGE,
