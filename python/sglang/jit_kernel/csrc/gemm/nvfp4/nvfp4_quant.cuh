@@ -19,7 +19,11 @@ limitations under the License.
 #include <cutlass/arch/config.h>
 
 #include <cuda.h>
+#ifndef USE_ROCM
 #include <cuda_fp8.h>
+#else
+#include <hip/hip_fp8.h>
+#endif
 
 #define ELTS_PER_THREAD 8
 

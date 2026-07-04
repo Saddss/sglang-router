@@ -6,8 +6,16 @@
 
 #pragma once
 
+#ifndef USE_ROCM
 #include <cuda_bf16.h>
+#else
+#include <hip/hip_bf16.h>
+#endif
+#ifndef USE_ROCM
 #include <cuda_fp16.h>
+#else
+#include <hip/hip_fp16.h>
+#endif
 
 #define FULL_MASK 0xffffffff
 
