@@ -394,9 +394,18 @@ class TestUnifiedRadixCacheEagleHiCacheStorageKey(CustomTestCase):
                 self.mem_pool_host = FakeHostPool()
                 self.prefetch_tokens_occupied = 0
                 self.prefetch_args = None
+                self.prefetch_attempts = 0
+                self.prefetch_declined_too_short = 0
+                self.prefetch_declined_rate_limited = 0
 
             def prefetch_rate_limited(self):
                 return False
+
+            def record_prefetch_detail(self, *args, **kwargs):
+                pass
+
+            def append_host_mem_release(self, *args, **kwargs):
+                pass
 
             def prefetch(
                 self,
