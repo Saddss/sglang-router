@@ -472,6 +472,10 @@ class HiCacheController:
             self.prefetch_capacity_limit = int(0.5 * self.mem_pool_host.size)
             # tracking the number of tokens locked in prefetching, updated by the main scheduler thread
             self.prefetch_tokens_occupied = 0
+            # prefetch attempt/decline counters (observability)
+            self.prefetch_attempts = 0
+            self.prefetch_declined_too_short = 0
+            self.prefetch_declined_rate_limited = 0
 
             # Use dedicated gloo groups so storage prefetch sync is isolated
             # from other collectives and consistent across CPxTP participants.
@@ -994,6 +998,28 @@ class HiCacheController:
             return True
         # todo: more sophisticated rate limiting based on storage backend performance
         return False
+
+    def record_prefetch_detail(
+        self, total_tokens: int, l1l2_miss: int, reason_misses: dict
+    ) -> None:
+        """Record one L3-demand request's prefetch miss detail (no-op; detailed
+        telemetry is not collected upstream)."""
+
+    def prefetch_stats_snapshot(self) -> dict:
+        """Minimal prefetch counter snapshot (subset of prod telemetry)."""
+        a = self.prefetch_attempts
+        declines = (
+            self.prefetch_declined_too_short + self.prefetch_declined_rate_limited
+        )
+        return {
+            "attempts": a,
+            "declined_too_short": self.prefetch_declined_too_short,
+            "declined_rate_limited": self.prefetch_declined_rate_limited,
+            "miss_rate": declines / a if a else 0.0,
+        }
+
+    def maybe_log_prefetch_stats(self, interval_s: float = 10.0) -> None:
+        """No-op; periodic prefetch-stats logging is not collected upstream."""
 
     def _storage_hit_query(self, operation) -> tuple[list[str], int]:
         last_hash = operation.last_hash
