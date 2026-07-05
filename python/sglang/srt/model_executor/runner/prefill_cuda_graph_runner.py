@@ -54,6 +54,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     ForwardMode,
     PPProxyTensors,
+    get_required_capture_hidden_mode,
 )
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
@@ -166,13 +167,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         self.capture_forward_mode = ForwardMode.EXTEND
         self.capture_hidden_mode = CaptureHiddenMode.NULL
-        # If returning hidden states is enabled, or if speculative prefill
-        # needs aux hidden states (DFLASH), capture the FULL variant up front.
+        # Speculative prefill needs aux hidden states (DFLASH), so capture the
+        # FULL variant up front. Request-level hidden-state modes are recaptured
+        # on demand.
         # Ported from main #27468.
-        if (
-            model_runner.server_args.enable_return_hidden_states
-            or model_runner.spec_algorithm.is_dflash()
-        ):
+        if model_runner.spec_algorithm.is_dflash():
             self.capture_hidden_mode = CaptureHiddenMode.FULL
         # EAGLE captures FULL hidden states for the target and LAST for the
         # draft (can_run_graph rejects on mismatch). BCG only; tc_piecewise
@@ -516,8 +515,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         # tc_piecewise captures with ForwardMode.EXTEND and spec_info=None.
         if forward_batch.forward_mode.is_target_verify():
-            return False
-        if forward_batch.capture_hidden_mode != self.capture_hidden_mode:
             return False
         # BCG-with-captured-metadata under DP attention: every rank must
         # have local tokens, and the batch must declare itself replayable.
@@ -906,9 +903,20 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._static_num_tokens = static_num_tokens
         return static_forward_batch
 
+    def recapture_if_needed(self, forward_batch: ForwardBatch) -> None:
+        required_capture_hidden_mode = get_required_capture_hidden_mode(
+            forward_batch.capture_hidden_mode,
+            forward_batch.spec_info,
+        )
+        if self.capture_hidden_mode != required_capture_hidden_mode:
+            self.capture_hidden_mode = required_capture_hidden_mode
+            self.backend.cleanup()
+            self.capture()
+
     def execute(
         self, forward_batch: ForwardBatch, **kwargs
     ) -> Union[LogitsProcessorOutput, PPProxyTensors, EmbeddingPoolerOutput]:
+        self.recapture_if_needed(forward_batch)
         with self.backend.replay_session():
             static_forward_batch = self.load_batch(forward_batch, **kwargs)
             static_num_tokens = len(static_forward_batch.input_ids)
