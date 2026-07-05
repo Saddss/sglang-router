@@ -25,7 +25,15 @@ from sglang.srt.server_args import get_global_server_args
 from sglang.srt.utils import is_cuda
 
 if is_cuda():
-    from sgl_kernel.flash_attn import flash_attn_varlen_func
+    try:
+        from sgl_kernel.flash_attn import flash_attn_varlen_func
+    except (ImportError, OSError) as e:
+
+        def flash_attn_varlen_func(*args, _import_error=e, **kwargs):
+            raise RuntimeError(
+                "MiMoAudioTokenizer requires sgl_kernel flash attention to run."
+            ) from _import_error
+
 else:
 
     def flash_attn_varlen_func(*args, **kwargs):
