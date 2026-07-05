@@ -1,15 +1,13 @@
 #pragma once
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#ifndef USE_ROCM
 #include <cuda.h>
-#ifndef USE_ROCM
 #include <cuda_bf16.h>
-#else
-#include <hip/hip_bf16.h>
-#endif
-#ifndef USE_ROCM
 #include <cuda_fp16.h>
 #else
+#include <hip/hip_runtime.h>
+#include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #endif
 #include <torch/all.h>

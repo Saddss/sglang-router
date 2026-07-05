@@ -21,13 +21,10 @@
 #include <ATen/cuda/CUDAContext.h>
 #ifndef USE_ROCM
 #include <cuda_fp8.h>
-#else
-#include <hip/hip_fp8.h>
-#endif
-#ifndef USE_ROCM
 #include <cuda_runtime.h>
 #else
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp8.h>
 #endif
 #include <torch/all.h>
 

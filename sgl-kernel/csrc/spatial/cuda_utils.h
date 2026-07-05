@@ -1,5 +1,5 @@
-#include <cuda.h>
 #ifndef USE_ROCM
+#include <cuda.h>
 #include <cuda_runtime.h>
 #else
 #include <hip/hip_runtime.h>

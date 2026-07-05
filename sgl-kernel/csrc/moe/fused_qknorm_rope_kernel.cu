@@ -21,23 +21,14 @@
 #include <c10/cuda/CUDAStream.h>
 #ifndef USE_ROCM
 #include <cuda_bf16.h>
-#else
-#include <hip/hip_bf16.h>
-#endif
-#ifndef USE_ROCM
 #include <cuda_fp16.h>
-#else
-#include <hip/hip_fp16.h>
-#endif
-#ifndef USE_ROCM
 #include <cuda_fp8.h>
-#else
-#include <hip/hip_fp8.h>
-#endif
-#ifndef USE_ROCM
 #include <cuda_runtime.h>
 #else
 #include <hip/hip_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
 #endif
 #include <torch/all.h>
 #include <torch/cuda.h>

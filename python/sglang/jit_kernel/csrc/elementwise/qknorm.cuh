@@ -13,12 +13,9 @@
 #include <cstdint>
 #ifndef USE_ROCM
 #include <cuda_bf16.h>
-#else
-#include <hip/hip_bf16.h>
-#endif
-#ifndef USE_ROCM
 #include <cuda_fp16.h>
 #else
+#include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #endif
 #include <type_traits>

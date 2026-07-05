@@ -7,13 +7,10 @@
 
 #ifndef USE_ROCM
 #include <cuda_bf16.h>
-#else
-#include <hip/hip_bf16.h>
-#endif
-#ifndef USE_ROCM
 #include <cuda_runtime.h>
 #else
 #include <hip/hip_runtime.h>
+#include <hip/hip_bf16.h>
 #endif
 
 namespace {

@@ -1,21 +1,15 @@
 // Adapted from https://github.com/vllm-project/vllm/blob/v0.8.2/csrc/custom_all_reduce.cuh
 #pragma once
 
+#ifndef USE_ROCM
 #include <cuda.h>
-#ifndef USE_ROCM
 #include <cuda_bf16.h>
-#else
-#include <hip/hip_bf16.h>
-#endif
-#ifndef USE_ROCM
 #include <cuda_fp16.h>
-#else
-#include <hip/hip_fp16.h>
-#endif
-#ifndef USE_ROCM
 #include <cuda_runtime.h>
 #else
 #include <hip/hip_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
 #endif
 
 #include <array>

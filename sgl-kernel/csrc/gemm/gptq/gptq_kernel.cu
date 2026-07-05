@@ -7,13 +7,10 @@ https://github.com/qwopqwop200/GPTQ-for-LLaMa
 #include <c10/cuda/CUDAGuard.h>
 #ifndef USE_ROCM
 #include <cuda_fp16.h>
-#else
-#include <hip/hip_fp16.h>
-#endif
-#ifndef USE_ROCM
 #include <cuda_runtime.h>
 #else
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #endif
 #include <torch/all.h>
 
