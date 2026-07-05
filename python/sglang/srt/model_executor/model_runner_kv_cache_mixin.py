@@ -533,14 +533,26 @@ class ModelRunnerKVCacheMixin:
             max_spec_draft_tokens = self.server_args.max_speculative_num_draft_tokens
             extra_max_context_len = get_req_to_token_extra_context_len(self.server_args)
 
-            if self.server_args.disaggregation_mode == "decode":
+            if (
+                self.server_args.disaggregation_mode == "decode"
+                or self.server_args.enable_pd_role_switch
+            ):
+                # With runtime P<->D role switching the pool must be role-agnostic.
+                # DecodeReqToTokenPool is a superset of ReqToTokenPool (same alloc
+                # interface + pre_alloc headroom), so a prefill-starting instance
+                # can also use it and later flip to decode without reallocation.
                 from sglang.srt.disaggregation.decode import (
                     DecodeReqToTokenPool,
                     HybridMambaDecodeReqToTokenPool,
                 )
 
-                # Extra slots for pre-allocated requests
-                pre_alloc_size = self.server_args.disaggregation_decode_extra_slots
+                # Extra slots for pre-allocated requests. A role-switch prefill
+                # instance pre-allocates this decode-flavored pool too, but the
+                # extra-slots default is only computed for the decode role, so
+                # fall back to 0 here to stay role-agnostic.
+                pre_alloc_size = (
+                    self.server_args.disaggregation_decode_extra_slots or 0
+                )
                 if config := self.mambaish_config:
                     self.req_to_token_pool = HybridMambaDecodeReqToTokenPool(
                         size=max_num_reqs,
