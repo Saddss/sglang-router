@@ -1,7 +1,12 @@
 import torch
 
+from sglang.jit_kernel.free_page_pool import free_dual_pool
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
-from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.paged import (
+    DeviceFreeListPagedAllocator,
+    PagedTokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.utils import is_npu
@@ -36,6 +41,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.dtype = dtype
         self.device = device
         self.page_size = page_size
+        self._device_free = (
+            envs.SGLANG_OPT_SWA_DEVICE_FREE.get() and page_size > 1 and not _is_npu
+        )
 
         full_kv_pool = getattr(kvcache, "full_kv_pool", None)
         swa_kv_pool = getattr(kvcache, "swa_kv_pool", None)
@@ -60,7 +68,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 PagedTokenToKVPoolAllocatorClass = NPUPagedTokenToKVPoolAllocator
             else:
                 PagedTokenToKVPoolAllocatorClass = PagedTokenToKVPoolAllocator
-            self.full_attn_allocator = PagedTokenToKVPoolAllocatorClass(
+            SubAllocatorClass = (
+                DeviceFreeListPagedAllocator
+                if self._device_free
+                else PagedTokenToKVPoolAllocatorClass
+            )
+            self.full_attn_allocator = SubAllocatorClass(
                 size,
                 page_size,
                 dtype,
@@ -68,7 +81,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 full_kv_pool,
                 need_sort,
             )
-            self.swa_attn_allocator = PagedTokenToKVPoolAllocatorClass(
+            self.swa_attn_allocator = SubAllocatorClass(
                 size_swa,
                 page_size,
                 dtype,
@@ -321,14 +334,23 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         # NOTE: the API is not idempotent.
         if self.is_not_in_free_group:
-            self.full_attn_allocator.free(free_index)
-            self.free_swa(free_index)
+            if self._device_free:
+                self._free_device(free_index, mark_full=True)
+            else:
+                self.full_attn_allocator.free(free_index)
+                self.free_swa(free_index)
         else:
             self.free_group.append(free_index)
-        assert (
-            self.full_attn_allocator.available_size() <= self.full_attn_allocator.size
-        )
-        assert self.swa_attn_allocator.available_size() <= self.swa_attn_allocator.size
+        if not self._device_free:
+            # available_size() would force a sync on the device-free path;
+            # its ring has an overflow guard covering the same corruption.
+            assert (
+                self.full_attn_allocator.available_size()
+                <= self.full_attn_allocator.size
+            )
+            assert (
+                self.swa_attn_allocator.available_size() <= self.swa_attn_allocator.size
+            )
 
     def set_full_to_swa_mapping(
         self, full_indices: torch.Tensor, swa_indices: torch.Tensor
@@ -348,6 +370,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if free_index.numel() == 0:
             return
 
+        if self._device_free:
+            self._free_device(free_index, mark_full=False)
+            return
+
         if self.page_size == 1:
             mapping_indices = free_index
         else:
@@ -357,6 +383,39 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         swa_indices = swa_indices[swa_indices > 0]
         self.swa_attn_allocator.free(swa_indices)
         self.full_to_swa_index_mapping[mapping_indices] = 0
+
+    def _free_device(self, free_index: torch.Tensor, mark_full: bool):
+        """Single-kernel free covering both pools: winner election per touched
+        full page dedups the scan, live swa pages append to the swa ring, the
+        mapping is zeroed, and (composite free only) the full pages append to
+        the full ring. No data-dependent shapes, no CPU-GPU sync.
+        """
+        if free_index.dtype != torch.int64:
+            free_index = free_index.to(torch.int64)
+        full_a = self.full_attn_allocator
+        swa_a = self.swa_attn_allocator
+        full_a._cur_epoch += 1
+        swa_a._cur_epoch += 1
+        free_dual_pool(
+            free_index,
+            full_a._page_epoch,
+            full_a._cur_epoch,
+            full_a._buf,
+            full_a._cap,
+            full_a._tail,
+            mark_full,
+            self.full_to_swa_index_mapping,
+            swa_a._page_epoch,
+            swa_a._cur_epoch,
+            swa_a._buf,
+            swa_a._cap,
+            swa_a._tail,
+            True,
+            self.page_size,
+        )
+        if mark_full:
+            full_a._mark_freed()
+        swa_a._mark_freed()
 
     def _expand_to_full_pages(self, indices: torch.Tensor) -> torch.Tensor:
         pages = torch.unique(indices // self.page_size)
@@ -413,6 +472,7 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         self.device = device
         self.need_sort = need_sort
         self._size_full = self._size_swa = size_swa
+        self._device_free = False
 
         self.swa_attn_allocator = TokenToKVPoolAllocator(
             size_swa,
