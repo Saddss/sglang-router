@@ -36,7 +36,15 @@ def flashinfer_rmsnorm(
     output: torch.Tensor,
     eps: float = EPS,
 ) -> None:
-    from flashinfer.norm import rmsnorm
+    try:
+        from flashinfer.norm import rmsnorm
+    except ImportError:
+        # flashinfer is CUDA-only; on ROCm fall back to a torch reference so
+        # the sglang JIT kernel still gets validated (matches flashinfer math).
+        x = input.float()
+        normed = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+        output.copy_((normed * weight.float()).to(output.dtype))
+        return
 
     rmsnorm(input, weight, out=output, eps=eps)
 
