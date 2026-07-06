@@ -6,7 +6,7 @@ SGLang Diffusion is a high-performance inference framework for image and video g
 
 ## Key Features
 
-- Broad model support across Wan, Hunyuan, Qwen-Image, FLUX, Z-Image, GLM-Image, and more
+- Broad model support across Wan, Hunyuan, Cosmos3, Qwen-Image, FLUX, Z-Image, GLM-Image, and more
 - Fast inference with `sgl-kernel`, JIT kernels, scheduler improvements, and caching acceleration
 - Multiple interfaces: `sglang generate`, `sglang serve`, and an OpenAI-compatible API
 - Multi-platform support for NVIDIA, AMD, Intel XPU, Ascend, Apple Silicon, and Moore Threads
@@ -45,6 +45,7 @@ sglang serve --model-path Qwen/Qwen-Image --port 30010
 - [Performance Overview](/docs/sglang-diffusion/performance-optimization): overview of attention, caching, and profiling
 - [Environment Variables](/docs/sglang-diffusion/environment_variables): platform, caching, storage, and debugging configuration
 - [Support New Models](/docs/sglang-diffusion/support_new_models): implementation guide for new diffusion pipelines
+- [Cosmos3 (Nano / Super)](/docs/sglang-diffusion/cosmos3): omni serving for T2I / T2V / I2V / V2V, joint video+sound, and robot action (policy / forward / inverse dynamics), with the native FlowUniPC scheduler
 - [CI Performance](/docs/sglang-diffusion/ci_perf): performance baseline generation
 
 ## References

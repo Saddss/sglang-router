@@ -8,6 +8,7 @@ from unittest import mock
 
 import torch
 from fastapi import HTTPException
+
 from sglang.multimodal_gen.configs.models.dits.cosmos3video import (
     _build_cosmos3_param_names_mapping,
 )
@@ -387,10 +388,16 @@ class TestCosmos3ActionUtils(unittest.TestCase):
         self.assertEqual(canonical_aspect_ratio(100, 50), "2,1")  # gcd fallback
 
     def test_build_action_prompt_matches_reference_json(self):
-        d = json.loads(build_action_prompt(
-            "Put the pot to the left of the purple item.", "ego_view",
-            num_frames=17, fps=5, height=544, width=736,
-        ))
+        d = json.loads(
+            build_action_prompt(
+                "Put the pot to the left of the purple item.",
+                "ego_view",
+                num_frames=17,
+                fps=5,
+                height=544,
+                width=736,
+            )
+        )
         self.assertEqual(
             d["cinematography"]["framing"],
             "This video is captured from a first-person perspective looking at the scene.",
@@ -403,7 +410,9 @@ class TestCosmos3ActionUtils(unittest.TestCase):
         self.assertEqual(d["aspect_ratio"], "4,3")
 
     def test_build_action_prompt_adds_terminal_punctuation(self):
-        d = json.loads(build_action_prompt("pick up the cube", "wrist_view", 17, 5, 544, 736))
+        d = json.loads(
+            build_action_prompt("pick up the cube", "wrist_view", 17, 5, 544, 736)
+        )
         self.assertEqual(d["actions"][0]["description"], "pick up the cube.")
 
     def test_bridge_embodiment_raw_dim(self):

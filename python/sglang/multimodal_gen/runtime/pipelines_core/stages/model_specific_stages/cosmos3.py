@@ -18,6 +18,7 @@ import numpy as np
 import PIL.Image
 import torch
 import torch.nn as nn
+
 from sglang.multimodal_gen.configs.sample.sampling_params import DataType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
@@ -65,10 +66,34 @@ COSMOS3_IMAGE_SYSTEM_PROMPT = (
 
 # Target (width, height) per resolution tier and aspect ratio.
 VIDEO_RES_SIZE_INFO: dict[str, dict[str, tuple[int, int]]] = {
-    "256": {"1,1": (256, 256), "4,3": (320, 256), "3,4": (256, 320), "16,9": (320, 192), "9,16": (192, 320)},
-    "480": {"1,1": (640, 640), "4,3": (736, 544), "3,4": (544, 736), "16,9": (832, 480), "9,16": (480, 832)},
-    "704": {"1,1": (960, 960), "4,3": (1088, 832), "3,4": (832, 1088), "16,9": (1280, 704), "9,16": (704, 1280)},
-    "720": {"1,1": (960, 960), "4,3": (1104, 832), "3,4": (832, 1104), "16,9": (1280, 720), "9,16": (720, 1280)},
+    "256": {
+        "1,1": (256, 256),
+        "4,3": (320, 256),
+        "3,4": (256, 320),
+        "16,9": (320, 192),
+        "9,16": (192, 320),
+    },
+    "480": {
+        "1,1": (640, 640),
+        "4,3": (736, 544),
+        "3,4": (544, 736),
+        "16,9": (832, 480),
+        "9,16": (480, 832),
+    },
+    "704": {
+        "1,1": (960, 960),
+        "4,3": (1088, 832),
+        "3,4": (832, 1088),
+        "16,9": (1280, 704),
+        "9,16": (704, 1280),
+    },
+    "720": {
+        "1,1": (960, 960),
+        "4,3": (1104, 832),
+        "3,4": (832, 1104),
+        "16,9": (1280, 720),
+        "9,16": (720, 1280),
+    },
 }
 
 VIEWPOINT_TEMPLATES: dict[str, str] = {
@@ -149,11 +174,11 @@ def build_action_prompt(
         description = description + "."
     prompt = {
         "cinematography": {
-            "framing": VIEWPOINT_TEMPLATES.get(view_point, VIEWPOINT_TEMPLATES["ego_view"])
+            "framing": VIEWPOINT_TEMPLATES.get(
+                view_point, VIEWPOINT_TEMPLATES["ego_view"]
+            )
         },
-        "actions": [
-            {"time": f"0:00-{minutes}:{secs:02d}", "description": description}
-        ],
+        "actions": [{"time": f"0:00-{minutes}:{secs:02d}", "description": description}],
         "duration": f"{int(duration_seconds)}s",
         "fps": float(fps),
         "resolution": {"H": int(height), "W": int(width)},
@@ -182,10 +207,14 @@ def get_raw_action_dim(embodiment: str) -> int:
     return EMBODIMENT_TO_RAW_ACTION_DIM[key]
 
 
-def load_action_stats(stats_path: str, stats_key: str = "global") -> dict[str, torch.Tensor]:
+def load_action_stats(
+    stats_path: str, stats_key: str = "global"
+) -> dict[str, torch.Tensor]:
     path = Path(stats_path)
     if not path.exists():
-        raise FileNotFoundError(f"Action normalization stats not found at {stats_path}.")
+        raise FileNotFoundError(
+            f"Action normalization stats not found at {stats_path}."
+        )
     raw = json.loads(path.read_text())
     if stats_key in raw:
         raw = raw[stats_key]
@@ -196,19 +225,27 @@ def load_action_stats(stats_path: str, stats_key: str = "global") -> dict[str, t
     }
 
 
-def normalize_action(action: torch.Tensor, method: str, stats: dict[str, torch.Tensor]) -> torch.Tensor:
+def normalize_action(
+    action: torch.Tensor, method: str, stats: dict[str, torch.Tensor]
+) -> torch.Tensor:
     if method == "quantile":
         q01, q99 = stats["q01"].to(action), stats["q99"].to(action)
-        return (2.0 * (action - q01) / (q99 - q01).clamp(min=1e-8) - 1.0).clamp(-1.0, 1.0)
+        return (2.0 * (action - q01) / (q99 - q01).clamp(min=1e-8) - 1.0).clamp(
+            -1.0, 1.0
+        )
     if method == "meanstd":
-        return (action - stats["mean"].to(action)) / stats["std"].to(action).clamp(min=1e-8)
+        return (action - stats["mean"].to(action)) / stats["std"].to(action).clamp(
+            min=1e-8
+        )
     if method == "minmax":
         lo, hi = stats["min"].to(action), stats["max"].to(action)
         return (2.0 * (action - lo) / (hi - lo).clamp(min=1e-8) - 1.0).clamp(-1.0, 1.0)
     raise ValueError(f"Unknown action normalization method {method!r}.")
 
 
-def denormalize_action(action: torch.Tensor, method: str, stats: dict[str, torch.Tensor]) -> torch.Tensor:
+def denormalize_action(
+    action: torch.Tensor, method: str, stats: dict[str, torch.Tensor]
+) -> torch.Tensor:
     if method == "quantile":
         q01, q99 = stats["q01"].to(action), stats["q99"].to(action)
         return (action + 1.0) / 2.0 * (q99 - q01) + q01
@@ -233,7 +270,9 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
         return VerificationResult()
 
     @staticmethod
-    def _resize_crop(image: PIL.Image.Image, target_w: int, target_h: int) -> torch.Tensor:
+    def _resize_crop(
+        image: PIL.Image.Image, target_w: int, target_h: int
+    ) -> torch.Tensor:
         scale = max(target_w / image.width, target_h / image.height)
         resize_w = int(np.ceil(scale * image.width))
         resize_h = int(np.ceil(scale * image.height))
@@ -243,7 +282,6 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
         image = image.crop((left, top, left + target_w, top + target_h))
         arr = np.asarray(image, dtype=np.float32) / 127.5 - 1.0
         return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
-
 
     _VIDEO_EXTS = (".mp4", ".avi", ".mov", ".webm", ".mkv")
 
@@ -297,7 +335,9 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
         if isinstance(vision_path, list):
             vision_path = vision_path[0] if vision_path else None
         if not isinstance(vision_path, str) or not vision_path:
-            raise ValueError("Cosmos3 action mode requires image_path (the observation).")
+            raise ValueError(
+                "Cosmos3 action mode requires image_path (the observation)."
+            )
 
         chunk = getattr(batch, "action_chunk_size", 16)
         num_frames = chunk + 1
@@ -618,15 +658,22 @@ class Cosmos3LatentPreparationStage(PipelineStage):
             vae_dtype = next(self.vae.parameters()).dtype
             t_cond = v2v_clip.shape[2]
             pixel_video = torch.zeros(
-                1, 3, batch.num_frames, batch.height, batch.width,
-                device=device, dtype=vae_dtype,
+                1,
+                3,
+                batch.num_frames,
+                batch.height,
+                batch.width,
+                device=device,
+                dtype=vae_dtype,
             )
             t_fill = min(t_cond, batch.num_frames)
-            pixel_video[:, :, :t_fill] = v2v_clip[:, :, :t_fill].to(device=device, dtype=vae_dtype)
+            pixel_video[:, :, :t_fill] = v2v_clip[:, :, :t_fill].to(
+                device=device, dtype=vae_dtype
+            )
             if t_fill < batch.num_frames:
-                pixel_video[:, :, t_fill:] = pixel_video[:, :, t_fill - 1 : t_fill].expand(
-                    -1, -1, batch.num_frames - t_fill, -1, -1
-                )
+                pixel_video[:, :, t_fill:] = pixel_video[
+                    :, :, t_fill - 1 : t_fill
+                ].expand(-1, -1, batch.num_frames - t_fill, -1, -1)
             with torch.no_grad():
                 cond_latent = self._vae_encode(pixel_video).to(dtype)
             condition_mask = torch.zeros(
@@ -1251,7 +1298,9 @@ class Cosmos3DenoisingStage(PipelineStage):
             if image_latent is not None:
                 if cond_latent_frames is not None:
                     for fi in cond_latent_frames:
-                        latents[:, :, fi : fi + 1, :, :] = image_latent[:, :, fi : fi + 1, :, :]
+                        latents[:, :, fi : fi + 1, :, :] = image_latent[
+                            :, :, fi : fi + 1, :, :
+                        ]
                 else:
                     latents[:, :, 0:1, :, :] = image_latent
 
@@ -1312,16 +1361,28 @@ class Cosmos3DenoisingStage(PipelineStage):
             current_timestep=current_timestep,
         )
         out_cond = self._run_transformer(
-            latents=latents, timestep=timestep, text_ids=cond_text_ids,
-            text_mask=cond_text_mask, video_shape=video_shape, fps=fps,
-            cache_key="cond", noisy_frame_mask=noisy_frame_mask,
-            max_text_seq_len=cond_text_seq_len, **extra,
+            latents=latents,
+            timestep=timestep,
+            text_ids=cond_text_ids,
+            text_mask=cond_text_mask,
+            video_shape=video_shape,
+            fps=fps,
+            cache_key="cond",
+            noisy_frame_mask=noisy_frame_mask,
+            max_text_seq_len=cond_text_seq_len,
+            **extra,
         )
         out_uncond = self._run_transformer(
-            latents=latents, timestep=timestep, text_ids=uncond_text_ids,
-            text_mask=uncond_text_mask, video_shape=video_shape, fps=fps,
-            cache_key="uncond", noisy_frame_mask=noisy_frame_mask,
-            max_text_seq_len=uncond_text_seq_len, **extra,
+            latents=latents,
+            timestep=timestep,
+            text_ids=uncond_text_ids,
+            text_mask=uncond_text_mask,
+            video_shape=video_shape,
+            fps=fps,
+            cache_key="uncond",
+            noisy_frame_mask=noisy_frame_mask,
+            max_text_seq_len=uncond_text_seq_len,
+            **extra,
         )
         cond = out_cond if isinstance(out_cond, tuple) else (out_cond,)
         uncond = out_uncond if isinstance(out_uncond, tuple) else (out_uncond,)

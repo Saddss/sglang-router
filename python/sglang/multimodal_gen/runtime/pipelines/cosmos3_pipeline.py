@@ -114,9 +114,7 @@ class Cosmos3Pipeline(ComposedPipelineBase):
         self.add_stage(Cosmos3TimestepPreparationStage(scheduler, transformer))
         self.add_stage(Cosmos3DenoisingStage(transformer, scheduler, server_args))
         self.add_stage(
-            Cosmos3DecodingStage(
-                vae, guardrails=guardrails_on, sound_vae=sound_vae
-            )
+            Cosmos3DecodingStage(vae, guardrails=guardrails_on, sound_vae=sound_vae)
         )
 
         logger.info(

@@ -422,7 +422,11 @@ class DiffGenerator:
         ):
             metrics = output_batch.metrics_list[output_index]
         action = output_batch.action
-        if action is not None and output_index is not None and len(action) > output_index:
+        if (
+            action is not None
+            and output_index is not None
+            and len(action) > output_index
+        ):
             action = action[output_index]
         return dict(
             prompt=req.prompt,

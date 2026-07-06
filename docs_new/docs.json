@@ -346,6 +346,10 @@
       "destination": "/docs/sglang-diffusion/contributing"
     },
     {
+      "source": "/diffusion/cosmos3.html",
+      "destination": "/docs/sglang-diffusion/cosmos3"
+    },
+    {
       "source": "/diffusion/development.html",
       "destination": "/docs/sglang-diffusion/installation"
     },
@@ -1196,6 +1200,7 @@
               "docs/sglang-diffusion/index",
               "docs/sglang-diffusion/installation",
               "docs/sglang-diffusion/compatibility_matrix",
+              "docs/sglang-diffusion/cosmos3",
               "docs/sglang-diffusion/disaggregation",
               "docs/sglang-diffusion/quantization",
               {
