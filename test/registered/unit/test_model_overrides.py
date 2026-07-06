@@ -446,7 +446,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
 
     def test_minimax_m2_enables_tf32_matmul(self):
         sa = self._construct("MiniMaxM2ForCausalLM", "llama")
-        self.assertTrue(sa.enable_tf32_matmul)  # dual-apply == legacy write
+        self.assertFalse(sa.enable_tf32_matmul)  # dual-apply retired: pristine
         self.assertIn(
             ("_minimax_m2_overrides", {"enable_tf32_matmul": True}),
             sa._resolved_overrides,
@@ -491,8 +491,8 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             config_extra=config_extra,
             enable_hierarchical_cache=True,
         )
-        # dual-apply == legacy writes
-        self.assertEqual(sa.swa_full_tokens_ratio, 1.0)
+        # dual-apply retired: the field stays pristine
+        self.assertEqual(sa.swa_full_tokens_ratio, 0.8)
         self.assertTrue(sa.disable_hybrid_swa_memory)
         flags = self._publish(sa)
         self.assertEqual(flags.swa_full_tokens_ratio, 1.0)
@@ -569,7 +569,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
 
         sa = self._construct("LlamaForCausalLM", "llama")
         expected = "flashinfer" if is_flashinfer_available() else "pytorch"
-        self.assertEqual(sa.sampling_backend, expected)
+        self.assertIsNone(sa.sampling_backend)  # dual-apply retired: pristine
         self.assertIn(
             ("_sampling_backend_default", {"sampling_backend": expected}),
             sa._resolved_overrides,
@@ -587,8 +587,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             "LlamaForCausalLM", "llama", enable_deterministic_inference=True
         )
         # two pass writers chain: default fill, then the deterministic force —
-        # last writer wins on the flags leaf and parity holds end-to-end.
-        self.assertEqual(sa.sampling_backend, "pytorch")
+        # last writer wins on the flags leaf; the server_args field stays
+        # pristine (dual-apply retired).
+        self.assertIsNone(sa.sampling_backend)
         flags = self._publish(sa)
         self.assertEqual(flags.sampling_backend, "pytorch")
         # the deterministic attention fill declared a compatible backend and
@@ -801,6 +802,42 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             self.assertEqual(_dllm_page_size(_view(page_size=64)), {})  # aligned
         self.assertEqual(_dllm_page_size(_view(dllm_algorithm=None)), {})
         self.assertEqual(_dllm_page_size(_view(disable_radix_cache=True)), {})
+
+    def test_dual_apply_retired_field_mechanics(self):
+        from sglang.srt.arg_groups.overrides import run_post_process_pass
+
+        live = SimpleNamespace(x="user", y=None, _resolved_overrides=[])
+
+        def _resolve_x(view):
+            return {"x": "resolved"} if view.x == "user" else {}
+
+        def _read_x(view):
+            return {"y": view.x}
+
+        with patch.object(overrides_module, "DUAL_APPLY_RETIRED", frozenset({"x"})):
+            run_post_process_pass(live, _resolve_x)
+            # declaration recorded, but server_args stays pristine
+            self.assertEqual(
+                live._resolved_overrides, [(_resolve_x.__qualname__, {"x": "resolved"})]
+            )
+            self.assertEqual(live.x, "user")
+            # a later pass sees the resolved value through the view overlay
+            run_post_process_pass(live, _read_x)
+            self.assertEqual(live.y, "resolved")
+
+    def test_parity_skips_retired_fields(self):
+        from sglang.srt.arg_groups.overrides import assert_flag_parity
+        from sglang.srt.runtime_context import Flags
+
+        flags = Flags()
+        flags.page_size = 64
+        args = SimpleNamespace(page_size=1)  # pristine differs from the leaf
+        with patch.object(
+            overrides_module, "DUAL_APPLY_RETIRED", frozenset({"page_size"})
+        ):
+            assert_flag_parity(flags, args, {"page_size"})  # no raise
+        with self.assertRaises(AssertionError):
+            assert_flag_parity(flags, args, {"page_size"})
 
     def test_overlap_disable_passes(self):
         from sglang.srt.arg_groups.overrides import (
@@ -1738,7 +1775,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertEqual(
             _intel_xpu_page_constraint(
                 _view(
-                    get_attention_backends=lambda: (None, "intel_xpu"),
+                    decode_attention_backend="intel_xpu",
                     use_mla_backend=lambda: False,
                 )
             ),
@@ -1747,7 +1784,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertEqual(
             _intel_xpu_page_constraint(
                 _view(
-                    get_attention_backends=lambda: (None, "intel_xpu"),
+                    decode_attention_backend="intel_xpu",
                     use_mla_backend=lambda: True,
                     page_size=16,  # MLA decode accepts 16
                 )

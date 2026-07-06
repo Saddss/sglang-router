@@ -162,14 +162,31 @@ def register_post_process(fn: Callable[..., dict]) -> Callable[..., dict]:
     return fn
 
 
+def _retired_field_overlay(server_args: Any) -> Dict[str, Any]:
+    """Accumulated declared values for dual-apply-retired fields: those no
+    longer live on ``server_args`` mid-resolution, so pass views overlay them
+    from the declaration stash (last writer wins, like the gate)."""
+    if not DUAL_APPLY_RETIRED:
+        return {}
+    overlay: Dict[str, Any] = {}
+    for _source, declared in getattr(server_args, "_resolved_overrides", None) or ():
+        for field, value in declared.items():
+            if field in DUAL_APPLY_RETIRED:
+                overlay[field] = value
+    return overlay
+
+
 def run_post_process_pass(server_args: Any, fn: Callable[..., dict]) -> None:
     """Transition-period invocation of one pass at its legacy handler slot.
 
-    Evaluates the pass on the live state (through a read-only view), appends
+    Evaluates the pass on the live state (through a read-only view; fields
+    with retired dual-apply are overlaid from the declaration stash), appends
     its declaration to the declaration stash, and dual-applies it in place —
     byte-identical to the imperative handler write this replaces.
     """
-    declared = fn(ResolvedView(server_args))
+    declared = fn(
+        ResolvedView(server_args, overlay=_retired_field_overlay(server_args))
+    )
     if not isinstance(declared, dict):
         raise TypeError(
             f"post-process pass {fn.__qualname__} must return a dict, "
@@ -187,6 +204,39 @@ def run_post_process_pass(server_args: Any, fn: Callable[..., dict]) -> None:
             stash = server_args._resolved_overrides = []
         stash.append(entry)
         apply_declarations_to_server_args(server_args, [entry])
+
+
+def resolved_view(server_args: Any) -> ResolvedView:
+    """Transition helper for mid-resolution code that is not a pass: a
+    read-only view of the resolving configuration (dual-apply-retired fields
+    overlaid from the declaration stash)."""
+    return ResolvedView(server_args, overlay=_retired_field_overlay(server_args))
+
+
+def attention_backends_of(cfg: Any) -> tuple:
+    """(prefill, decode) attention backends of a config-shaped object (a
+    ResolvedView mid-resolution, or pristine server_args at dispatch time):
+    split fields fall back to the base backend."""
+    prefill = (
+        cfg.prefill_attention_backend
+        if cfg.prefill_attention_backend
+        else cfg.attention_backend
+    )
+    decode = (
+        cfg.decode_attention_backend
+        if cfg.decode_attention_backend
+        else cfg.attention_backend
+    )
+    return prefill, decode
+
+
+def mamba_extra_buffer_of(cfg: Any) -> bool:
+    """Mid-resolution equivalent of runtime_context.mamba_extra_buffer_enabled:
+    reads the (possibly overlaid) strategy from a config-shaped object."""
+    return cfg.disable_radix_cache is False and cfg.mamba_radix_cache_strategy in (
+        "extra_buffer",
+        "extra_buffer_lazy",
+    )
 
 
 def declare_load_time_override(source: str, declared: Dict[str, Any]) -> None:
@@ -1520,6 +1570,51 @@ def _mla_backend_page_constraints(view: Any) -> dict:
 
 
 @register_post_process
+def _mla_kv_cache_dtype_checks(view: Any) -> dict:
+    """Read-only validation pass in the attention-backend compatibility
+    handler: the TRT-LLM and tokenspeed MLA backends constrain the resolved
+    kv-cache dtype (the field is dual-apply-retired, so the checks must read
+    the view)."""
+    if (
+        view.attention_backend == "trtllm_mla"
+        or view.decode_attention_backend == "trtllm_mla"
+    ):
+        if not is_blackwell_supported():
+            raise ValueError(
+                "TRTLLM MLA backend is only supported on Blackwell GPUs (SM100/SM12x). Please use a different backend."
+            )
+        if view.kv_cache_dtype not in ["fp8_e4m3", "fp4_e2m1", "bf16", "auto"]:
+            raise ValueError(
+                "TensorRT-LLM MLA backend only supports kv-cache-dtype of fp8_e4m3, fp4_e2m1, bf16, or auto."
+            )
+    if (
+        view.attention_backend == "tokenspeed_mla"
+        or view.decode_attention_backend == "tokenspeed_mla"
+    ):
+        if not is_blackwell_supported():
+            raise ValueError(
+                "tokenspeed_mla backend is only supported on Blackwell GPUs (SM100/SM12x)."
+            )
+        if view.kv_cache_dtype not in ["fp8_e4m3"]:
+            raise ValueError(
+                "tokenspeed_mla backend requires kv-cache-dtype=fp8_e4m3, "
+                f"got {view.kv_cache_dtype}."
+            )
+    return {}
+
+
+@register_post_process
+def _hisparse_validation(view: Any) -> dict:
+    """Read-only validation pass: --enable-hisparse constraints (model class,
+    radix cache, kv dtype, DSA backends) read the resolved values through the
+    view."""
+    from sglang.srt.arg_groups.hisparse_hook import validate_hisparse
+
+    validate_hisparse(view)
+    return {}
+
+
+@register_post_process
 def _cutedsl_prefill_backend_fill(view: Any) -> dict:
     """Slot pass in the attention-backend compatibility handler: CuteDSL MLA
     is decode-only, so validate the combination and default the prefill side
@@ -1610,7 +1705,7 @@ def _attention_backend_platform_fallbacks(view: Any) -> dict:
 
 @register_post_process
 def _intel_xpu_page_constraint(view: Any) -> dict:
-    _, decode_backend = view.get_attention_backends()
+    _, decode_backend = attention_backends_of(view)
     if decode_backend == "intel_xpu":
         if view.use_mla_backend():
             supported_page_sizes = [16, 32, 64, 128]
@@ -1671,6 +1766,18 @@ def _page_size_default(view: Any) -> dict:
 def _data_parallelism_defaults(view: Any) -> dict:
     if view.dp_size == 1:
         return {"enable_dp_attention": False, "enable_dp_lm_head": False}
+    return {}
+
+
+@register_post_process
+def _dp_lm_head_validation(view: Any) -> dict:
+    """Read-only validation pass: dp-attention is a prerequisite for the
+    dp LM head. Reads the mid-resolution values through the view (the field
+    is dual-apply-retired)."""
+    if view.enable_dp_lm_head:
+        assert (
+            view.enable_dp_attention
+        ), "Please enable dp attention when setting enable_dp_lm_head. "
     return {}
 
 
@@ -1937,6 +2044,65 @@ def apply_model_overrides(
     return records
 
 
+# Fields whose transition dual-apply is retired: every reader of the resolved
+# value goes through the flags tier (post-publish reads) or the pass view
+# (mid-resolution reads), so declarations no longer mutate server_args and
+# the field stays pristine user input. Grown per field as reader sweeps
+# complete; the publish parity assert skips these fields.
+DUAL_APPLY_RETIRED: frozenset = frozenset(
+    {
+        # All readers flipped: model LM-head constructions + the logits
+        # processor read get_flags(); require_mlp_tp_gather reads the leaf;
+        # the dp-attention prerequisite check is a view-reading validation
+        # pass.
+        "enable_dp_lm_head",
+        # Sole production reader is the ModelRunner tf32 toggle, on the tier.
+        "enable_tf32_matmul",
+        # Model-file readers and the routed-experts capturer read the tier;
+        # the remaining __post_init__ writers are earlier imperative writes,
+        # captured by publish-time materialization.
+        "disable_shared_experts_fusion",
+        # Sampler construction, the deterministic force and the token-oracle
+        # gate all read the tier; the hpu/cpu early writers stay imperative.
+        "sampling_backend",
+        # Pool configurator reads the tier; the range check in
+        # _handle_cache_compatibility validates the pristine user input.
+        "swa_full_tokens_ratio",
+        # Communicator and capture-time runner read the tier; the
+        # deprecated-alias fill runs pre-declaration on pristine input.
+        "flashinfer_allreduce_fusion_backend",
+        # initialize_moe_config reads the tier for the draft MoE fields.
+        "speculative_moe_runner_backend",
+        "speculative_moe_a2a_backend",
+        # TBO / communicator / dp-attention init / the require_* helpers read
+        # the tier; check_server_args validates the pristine user input.
+        "moe_dense_tp_size",
+        # Attention backends / disagg handshake / configure_kv_cache_dtype /
+        # model init read the tier; the MLA and hisparse validations are
+        # view-reading passes; the kv4/prefill-only gates key on values no
+        # declaration produces.
+        "kv_cache_dtype",
+        # DSA backend init, the kv-cache mixin and the DeepSeek forward
+        # methods read the tier; hisparse validation reads the view.
+        "dsa_prefill_backend",
+        "dsa_decode_backend",
+        # ModelRunner / sarvam forward dispatch / frozen-KV draft selection
+        # read resolved_attention_backends(); every mid-resolution consumer
+        # goes through _resolved_attention_backends() (view-reading); the
+        # registry dispatch callables read the pristine input by design; the
+        # NPU early defaults are pre-resolution input synthesis.
+        "prefill_attention_backend",
+        "decode_attention_backend",
+        # KV-cache builder / runners / schedule-batch hot path read the
+        # mamba_extra_buffer_* helpers on the tier; the mamba validators and
+        # the optimistic-prefill gate read the view; the __post_init__ False
+        # reset writes the pristine default.
+        "uses_mamba_radix_cache",
+        "mamba_radix_cache_strategy",
+    }
+)
+
+
 def apply_declarations_to_server_args(
     server_args: Any,
     declarations: Sequence[Tuple[str, Dict[str, Any]]],
@@ -1967,6 +2133,8 @@ def apply_declarations_to_server_args(
                 )
     for _source, decl in list(declarations) + list(terminal):
         for field, value in decl.items():
+            if field in DUAL_APPLY_RETIRED:
+                continue
             setattr(server_args, field, value)
 
 
@@ -2002,6 +2170,10 @@ def assert_flag_parity(
     (dual-applied) ``server_args`` value."""
     mismatches = []
     for field in fields:
+        if field in DUAL_APPLY_RETIRED:
+            # server_args stays pristine for retired fields; the leaf alone
+            # carries the resolved value.
+            continue
         owner, leaf = resolve_flag_leaf(flags, field, leaf_map=leaf_map)
         flag_value = getattr(owner, leaf)
         args_value = getattr(server_args, field)
