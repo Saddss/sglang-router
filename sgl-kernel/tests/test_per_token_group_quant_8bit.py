@@ -118,8 +118,11 @@ def test_per_token_group_quant_with_column_major(
     )
 
     arch_major, _ = torch.cuda.get_device_capability(torch.cuda.current_device())
-    if flags["scale_ue8m0"] and (arch_major <= 9):
-        pytest.skip("Only Blackwell need ue8m0 fusion")
+    if flags["scale_ue8m0"] and (arch_major != 10):
+        # ue8m0 scales route through DeepGEMM's SF transform, which supports
+        # SM90/SM100 only (no SM120/121); pre-Blackwell does not need the
+        # fusion either, so the path is exercised on SM100-family alone.
+        pytest.skip("ue8m0 fusion requires DeepGEMM (SM100-family only)")
         return
 
     if (flags["scale_ue8m0"] and (group_size != 128)) or (

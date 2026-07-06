@@ -296,6 +296,10 @@ def reference_torch_decode(
     return out_ref, lse_ref
 
 
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] not in (9, 10),
+    reason="Sparse Attention Forward Kernel is only supported on SM90a and SM100f",
+)
 @pytest.mark.parametrize("s_q", S_Q_PREFILL)
 @pytest.mark.parametrize("kv_topk", KV_TOPK_PREFILL)
 @torch.inference_mode()
