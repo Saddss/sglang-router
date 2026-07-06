@@ -101,6 +101,8 @@ from sglang.srt.utils import (
     use_intel_xpu_backend,
 )
 from sglang.srt.hardware_backend.npu.quantization.fused_moe_method_npu import (
+    maybe_apply_deepep_npu,
+    npu_apply_without_routing_weights_fp8,
     npu_fused_experts_fp8,
 )
 
@@ -1328,7 +1330,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 _is_cpu_amx_available
             ), "Fp8MoEMethod on CPU requires that CPU has AMX support"
             _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
-        elif _is_npu:
+        elif _is_npu and not self.use_mxfp8:
             if _is_npu_before_atlas_a5:
                 layer.w13_weight.data = (
                     layer.w13_weight.data.view(torch.uint8)
@@ -1872,6 +1874,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         moe_runner_config = self.moe_runner_config
 
         if _is_npu:
+            if self.block_quant and not self.use_mxfp8:
+                combine_input = maybe_apply_deepep_npu(self, layer, dispatch_output)
+                if combine_input is not None:
+                    return combine_input
+
             topk_weights, topk_ids, _ = dispatch_output.topk_output
             topk_ids = topk_ids.to(torch.int32)
             topk_weights = topk_weights.to(x.dtype)
@@ -2113,6 +2120,29 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
 
         return self.runner.run(dispatch_output, quant_info)
+
+    def apply_without_routing_weights(
+        self,
+        layer: torch.nn.Module,
+        hidden_states: torch.Tensor,
+        hidden_states_scale: Optional[torch.Tensor],
+        group_list_type: int,
+        group_list: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if not (_is_npu and self.block_quant and not self.use_mxfp8):
+            raise NotImplementedError(
+                "Fp8MoEMethod.apply_without_routing_weights is only implemented "
+                "for NPU block-FP8."
+            )
+        return npu_apply_without_routing_weights_fp8(
+            layer,
+            hidden_states,
+            hidden_states_scale,
+            group_list_type,
+            group_list,
+            output_dtype,
+        )
 
     def _ensure_cutlass_buffers_initialized(self, layer: Module) -> None:
         if getattr(self, "_cutlass_buffers_ready", False):
