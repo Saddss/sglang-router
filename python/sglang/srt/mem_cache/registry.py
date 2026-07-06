@@ -167,10 +167,14 @@ def _create_unified_radix_cache(
     if use_mlx() and ctx.is_hybrid_ssm:
         from sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state import (
             MlxAuxiliaryStateComponent,
+            MlxAuxiliaryStateControllerComponent,
         )
 
         params.component_registry_override = {
             ComponentType.MAMBA: MlxAuxiliaryStateComponent,
+        }
+        params.controller_component_registry_override = {
+            ComponentType.MAMBA: MlxAuxiliaryStateControllerComponent,
         }
     cache = UnifiedRadixCache(params)
     if ctx.enable_hierarchical_cache:

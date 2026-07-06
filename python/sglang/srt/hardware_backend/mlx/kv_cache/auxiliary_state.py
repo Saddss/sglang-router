@@ -17,6 +17,9 @@ import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertResult
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.unified_cache.controller.mamba_component import (
+    MambaControllerComponent,
+)
 from sglang.srt.mem_cache.unified_cache_components.mamba_component import (
     MambaComponent,
 )
@@ -278,21 +281,25 @@ class MlxAuxiliaryStateReqToTokenPool(ReqToTokenPool):
 class MlxAuxiliaryStateComponent(MambaComponent):
     """Unified radix component for MLX native auxiliary-state snapshots."""
 
-    def __init__(self, cache, params):
+    def __init__(self, tree_core, params):
         if params.enable_mamba_extra_buffer:
             raise NotImplementedError(
                 "MLX auxiliary-state radix cache does not support "
                 "enable_mamba_extra_buffer yet."
             )
-        pool = getattr(cache.req_to_token_pool, "auxiliary_state_pool", None)
+        pool = getattr(params.req_to_token_pool, "auxiliary_state_pool", None)
         if not isinstance(pool, MlxAuxiliaryStatePool):
             raise TypeError(
                 "MlxAuxiliaryStateComponent requires MlxAuxiliaryStatePool, "
                 f"got {type(pool)}"
             )
-        TreeComponent.__init__(self, cache, params)
+        TreeComponent.__init__(self, tree_core, params)
         self.enable_mamba_extra_buffer = False
         self._mamba_pool_host = None
+
+
+class MlxAuxiliaryStateControllerComponent(MambaControllerComponent):
+    """Controller-side request-lifecycle hooks for MLX auxiliary-state snapshots."""
 
     @staticmethod
     def _tracked_value(req) -> tuple[object | None, bool]:
@@ -324,15 +331,13 @@ class MlxAuxiliaryStateComponent(MambaComponent):
             insert_params.mamba_value = auxiliary_value
         else:
             source_value = auxiliary_value
-            forked_value = self.cache.req_to_token_pool.auxiliary_state_pool.fork_from(
+            forked_value = self.req_to_token_pool.auxiliary_state_pool.fork_from(
                 source_value
             )
             if forked_value is None:
                 self.cache.evict(EvictParams(num_tokens=0, mamba_num=1))
-                forked_value = (
-                    self.cache.req_to_token_pool.auxiliary_state_pool.fork_from(
-                        source_value
-                    )
+                forked_value = self.req_to_token_pool.auxiliary_state_pool.fork_from(
+                    source_value
                 )
                 assert forked_value is not None, "Can not alloc MLX auxiliary cache"
             insert_params.mamba_value = forked_value
@@ -351,7 +356,7 @@ class MlxAuxiliaryStateComponent(MambaComponent):
                 and insert_params.mamba_value is not None
                 and (insert_result is None or insert_result.mamba_exist)
             ):
-                self.cache.req_to_token_pool.auxiliary_state_pool.free(
+                self.req_to_token_pool.auxiliary_state_pool.free(
                     insert_params.mamba_value
                 )
             if bool(
@@ -359,7 +364,7 @@ class MlxAuxiliaryStateComponent(MambaComponent):
             ):
                 track_buffer = getattr(req, "mamba_ping_pong_track_buffer", None)
                 if track_buffer is not None:
-                    self.cache.req_to_token_pool.auxiliary_state_pool.free(track_buffer)
+                    self.req_to_token_pool.auxiliary_state_pool.free(track_buffer)
                 req.mamba_ping_pong_track_buffer = None
                 req.mamba_next_track_idx = None
             req.mamba_last_track_seqlen = None
@@ -373,17 +378,17 @@ class MlxAuxiliaryStateComponent(MambaComponent):
         )
         if uses_track_slot:
             keep_track_slot = not auxiliary_value_exists
-            self.cache.req_to_token_pool.free_auxiliary_state_cache(
+            self.req_to_token_pool.free_auxiliary_state_cache(
                 req,
                 track_buffer_to_keep=0 if keep_track_slot else None,
             )
         elif auxiliary_value_exists:
-            self.cache.req_to_token_pool.free_auxiliary_state_cache(req)
+            self.req_to_token_pool.free_auxiliary_state_cache(req)
         else:
             # The radix tree now owns the live auxiliary-state slot.
             track_buffer = getattr(req, "mamba_ping_pong_track_buffer", None)
             if track_buffer is not None:
-                self.cache.req_to_token_pool.auxiliary_state_pool.free(track_buffer)
+                self.req_to_token_pool.auxiliary_state_pool.free(track_buffer)
                 req.mamba_ping_pong_track_buffer = None
                 req.mamba_next_track_idx = None
             req.mamba_pool_idx = None

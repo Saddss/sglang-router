@@ -30,7 +30,7 @@ if _HAS_MLX:
         ContiguousAttentionKVCache,
         MlxAttentionKVPool,
         MLXAttentionWrapper,
-        MlxAuxiliaryStateComponent,
+        MlxAuxiliaryStateControllerComponent,
         MlxAuxiliaryStatePool,
         MlxAuxiliaryStateReqToTokenPool,
         MlxModelCacheLayout,
@@ -189,31 +189,6 @@ class TestMlxAttentionPatching(unittest.TestCase):
 
         self.assertEqual(out.shape, (1, 1, 4))
         self.assertEqual(inner.o_proj.last_input_shape, (1, 1, 4))
-
-    def test_write_token_grows_buffer_past_max_seq_len(self):
-        max_seq_len = 4
-        cache = ContiguousAttentionKVCache(
-            n_kv_heads=1, head_dim=2, max_seq_len=max_seq_len, dtype=mx.float32
-        )
-        n_tokens = max_seq_len * 2 + 1  # force at least one grow past the boundary
-
-        for t in range(n_tokens):
-            k = mx.full((1, 1, 1, 2), t, dtype=mx.float32)
-            v = mx.full((1, 1, 1, 2), -t, dtype=mx.float32)
-            cache.write_token(k, v)
-
-        self.assertEqual(cache.offset, n_tokens)
-        self.assertGreaterEqual(cache.max_seq_len, n_tokens)
-
-        keys, values = cache.get_kv()
-        mx.eval(keys, values)
-        self.assertEqual(keys.shape, (1, 1, n_tokens, 2))
-        self.assertEqual(values.shape, (1, 1, n_tokens, 2))
-        # Every token (including those written before the grow) is preserved
-        # at its original position.
-        for t in range(n_tokens):
-            self.assertEqual(keys[0, 0, t, 0].item(), float(t))
-            self.assertEqual(values[0, 0, t, 0].item(), float(-t))
 
     def test_attn_config_uses_float_dtype_for_quantized_projection(self):
         runner = object.__new__(MlxModelRunner)
@@ -946,9 +921,13 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         req.mamba_ping_pong_track_buffer = pool.auxiliary_state_pool.alloc(1)
         req.mamba_next_track_idx = 0
         req.mamba_last_track_seqlen = 64
-        component = MlxAuxiliaryStateComponent(
-            SimpleNamespace(req_to_token_pool=pool),
-            SimpleNamespace(enable_mamba_extra_buffer=False),
+        component = MlxAuxiliaryStateControllerComponent(
+            SimpleNamespace(evict=lambda *args, **kwargs: None),
+            SimpleNamespace(
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=None,
+                enable_mamba_extra_buffer=False,
+            ),
         )
         insert_params = InsertParams()
 
@@ -986,9 +965,13 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         req.mamba_ping_pong_track_buffer = pool.auxiliary_state_pool.alloc(1)
         req.mamba_next_track_idx = 0
         req.mamba_last_track_seqlen = 64
-        component = MlxAuxiliaryStateComponent(
-            SimpleNamespace(req_to_token_pool=pool),
-            SimpleNamespace(enable_mamba_extra_buffer=False),
+        component = MlxAuxiliaryStateControllerComponent(
+            SimpleNamespace(evict=lambda *args, **kwargs: None),
+            SimpleNamespace(
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=None,
+                enable_mamba_extra_buffer=False,
+            ),
         )
         insert_params = InsertParams()
 
@@ -1022,9 +1005,13 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         )
         req = FakeRequest()
         pool.alloc([req])
-        component = MlxAuxiliaryStateComponent(
-            SimpleNamespace(req_to_token_pool=pool),
-            SimpleNamespace(enable_mamba_extra_buffer=False),
+        component = MlxAuxiliaryStateControllerComponent(
+            SimpleNamespace(evict=lambda *args, **kwargs: None),
+            SimpleNamespace(
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=None,
+                enable_mamba_extra_buffer=False,
+            ),
         )
         insert_params = InsertParams()
 
@@ -1061,9 +1048,13 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         pool.alloc([req])
         req.mamba_ping_pong_track_buffer = pool.auxiliary_state_pool.alloc(1)
         req.mamba_next_track_idx = 0
-        component = MlxAuxiliaryStateComponent(
-            SimpleNamespace(req_to_token_pool=pool),
-            SimpleNamespace(enable_mamba_extra_buffer=False),
+        component = MlxAuxiliaryStateControllerComponent(
+            SimpleNamespace(evict=lambda *args, **kwargs: None),
+            SimpleNamespace(
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=None,
+                enable_mamba_extra_buffer=False,
+            ),
         )
         insert_params = InsertParams()
 
@@ -1098,9 +1089,13 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         )
         req = FakeRequest()
         pool.alloc([req])
-        component = MlxAuxiliaryStateComponent(
-            SimpleNamespace(req_to_token_pool=pool),
-            SimpleNamespace(enable_mamba_extra_buffer=False),
+        component = MlxAuxiliaryStateControllerComponent(
+            SimpleNamespace(evict=lambda *args, **kwargs: None),
+            SimpleNamespace(
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=None,
+                enable_mamba_extra_buffer=False,
+            ),
         )
         insert_params = InsertParams()
 

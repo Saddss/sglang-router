@@ -10,7 +10,6 @@ from numpy import float64
 
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
-    EvictParams,
     IncLockRefResult,
     InsertParams,
     InsertResult,
@@ -20,12 +19,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer, PoolTransferResult
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-    from sglang.srt.mem_cache.unified_radix_cache import (
-        UnifiedRadixCache,
-        UnifiedTreeNode,
-    )
+    from sglang.srt.mem_cache.unified_cache.cache_action import CacheAction
+    from sglang.srt.mem_cache.unified_cache.radix_tree_core import RadixTreeCore
+    from sglang.srt.mem_cache.unified_radix_cache import NodeId, UnifiedTreeNode
 
 
 class ComponentType(int, Enum):
@@ -104,8 +101,9 @@ def next_component_uuid() -> int:
 
 
 class TreeComponent(ABC):
-    def __init__(self, cache: UnifiedRadixCache, params: CacheInitParams):
-        self.cache = cache
+    def __init__(self, tree_core: RadixTreeCore, params: CacheInitParams):
+        self.tree_core = tree_core
+        self.is_evict_device_ongoing = False
 
     # Subclasses MUST set this as a class attribute (not @property)
     component_type: ComponentType
@@ -133,9 +131,9 @@ class TreeComponent(ABC):
             case LRURefreshPhase.WALKDOWN:
                 if node.component_data[ct].value is None:
                     return
-                self.cache.lru_lists[ct].reset_node_mru(node)
+                self.tree_core.lru_lists[ct].reset_node_mru(node)
             case LRURefreshPhase.MATCH_END:
-                self.cache.lru_lists[ct].reset_node_and_parents_mru(
+                self.tree_core.lru_lists[ct].reset_node_and_parents_mru(
                     node, root_node, self.node_has_component_data
                 )
             case LRURefreshPhase.INSERT_END:
@@ -181,6 +179,7 @@ class TreeComponent(ABC):
         total_prefix_len: int,
         value_slice: torch.Tensor,
         params: InsertParams,
+        cache_actions: list[CacheAction],
     ) -> int:
         """Called per-node when an insert's key overlaps an existing node.
         Returns the index within value_slice from which this component
@@ -190,12 +189,20 @@ class TreeComponent(ABC):
         portion: value_slice[dup_start:consumed_from]."""
         return prefix_len
 
+    def should_skip_leaf_creation(
+        self, total_prefix_len: int, key_len: int, params: InsertParams
+    ) -> bool:
+        """Return True to veto leaf creation when the entire new leaf would
+        be a tombstone for this component."""
+        return False
+
     def recover_after_unevict(
         self,
         node: UnifiedTreeNode,
         prefix_len: int,
         total_prefix_len: int,
         params: InsertParams,
+        cache_actions: list[CacheAction],
     ) -> None:
         """Called after _unevict_node_on_insert restores the base (Full) value
         on an evicted node. Aux components (e.g. SWA) override this to rebuild
@@ -242,6 +249,7 @@ class TreeComponent(ABC):
     def evict_component(
         self,
         node: UnifiedTreeNode,
+        device_frees: dict[ComponentType, list[torch.Tensor]],
         target: EvictLayer = EvictLayer.DEVICE,
     ) -> tuple[int, int]:
         """Free this component's KV resources on a node being evicted.
@@ -284,17 +292,51 @@ class TreeComponent(ABC):
         - Full evict internal: cascades to SWA + Mamba."""
         return 0
 
+    def evict_device_start(self, request_cnt: int) -> None:
+        """Begin this component's device-eviction walk (build its cursor/heap)."""
+        assert (
+            not self.is_evict_device_ongoing
+        ), f"{self.component_type} device eviction already in progress"
+        self._evict_device_start(request_cnt)
+        self.is_evict_device_ongoing = True
+
+    def evict_device_next_node(
+        self,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+    ) -> Optional[NodeId]:
+        """Return the next device-leaf node for the driver to evict, or None.
+        Internal nodes are tombstoned inline (no IO)."""
+        assert (
+            self.is_evict_device_ongoing
+        ), f"{self.component_type} device eviction not started"
+        return self._evict_device_next_node(tracker, device_frees)
+
+    def evict_device_end(self) -> None:
+        """Clear this component's device-eviction walk state."""
+        assert (
+            self.is_evict_device_ongoing
+        ), f"{self.component_type} device eviction not started"
+        self._evict_device_end()
+        self.is_evict_device_ongoing = False
+
     @abstractmethod
-    def drive_eviction(
-        self, params: EvictParams, tracker: dict[ComponentType, int]
-    ) -> None:
-        """Drive eviction from this component's LRU list.
-        Each component extracts its own request from params, walks its own
-        LRU, evicts, and calls cache._cascade_evict for priority cascade.
-        Updates the shared tracker with freed amounts for all components.
-        - Full: walks leaf LRU, evicts full then cascades entire leaf.
-        - Mamba: walks full LRU; tombstones internal nodes (with cascade
-          to equal-priority components like swa), cascades leaves to all."""
+    def _evict_device_start(self, request_cnt: int) -> None:
+        """Build this component's eviction cursor/heap."""
+        ...
+
+    @abstractmethod
+    def _evict_device_next_node(
+        self,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+    ) -> Optional[NodeId]:
+        """Advance the walk; return the next device leaf or None."""
+        ...
+
+    @abstractmethod
+    def _evict_device_end(self) -> None:
+        """Clear this component's eviction cursor/heap."""
         ...
 
     @abstractmethod
@@ -339,45 +381,6 @@ class TreeComponent(ABC):
         When ``lock_host`` is True, the inverse host-side semantics apply."""
         ...
 
-    def prepare_for_caching_req(
-        self,
-        req: Req,
-        insert_params: InsertParams,
-        token_ids_len: int,
-        is_finished: bool,
-    ) -> Optional[int]:
-        """Prepare component-specific data before insert, fill component
-        fields in insert_params, return effective cache_len.
-        Return None for no truncation opinion (use full length);
-        return int >= 0 for effective cache length.
-        - Full: no-op, returns None.
-        - SWA: sets insert_params.swa_evicted_seqlen on finished; returns None.
-        - Mamba: prepares mamba_value (finished from ping-pong buffer,
-          unfinished fork from req); returns mamba_last_track_seqlen."""
-        return None
-
-    def cleanup_after_caching_req(
-        self,
-        req: Req,
-        is_finished: bool,
-        insert_result: Optional[InsertResult] = None,
-        insert_params: Optional[InsertParams] = None,
-    ) -> None:
-        """Post-cache cleanup for component-specific resources.
-
-        ``is_finished`` — whether the request has finished generation.
-        True means the request is complete and its resources can be released;
-        ``insert_result`` is None when insert was skipped (cache disabled
-        or effective_cache_len <= 0); treat as "no insert happened".
-        ``insert_params`` is None only on the disabled path; on early-return
-        paths it is still provided so components can free their resources."""
-        pass
-
-    def free_out_of_window_slots(
-        self, req: Req, pre_len: int, insert_params: InsertParams
-    ) -> None:
-        pass
-
     # ---- HiCache Hooks ----
 
     def build_hicache_transfers(
@@ -385,7 +388,8 @@ class TreeComponent(ABC):
         node: UnifiedTreeNode,
         phase: CacheTransferPhase,
         *,
-        req: Optional[Req] = None,
+        mamba_pool_idx: Optional[torch.Tensor] = None,
+        host_indices: Optional[torch.Tensor] = None,
         token_ids: Optional[Sequence[int]] = None,
         prefetch_tokens: int = 0,
         last_hash: Optional[str] = None,
@@ -400,6 +404,7 @@ class TreeComponent(ABC):
         phase: CacheTransferPhase,
         transfers: list[PoolTransfer] = (),
         *,
+        cache_actions: list[CacheAction],
         insert_result: Optional[InsertResult] = None,
         pool_storage_result: Optional[PoolTransferResult] = None,
     ) -> None:
@@ -407,7 +412,10 @@ class TreeComponent(ABC):
         pass
 
     def drive_host_eviction(
-        self, num_tokens: int, tracker: dict[ComponentType, int]
+        self,
+        num_tokens: int,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> None:
         """Evict from this component's host-side resources.
         Called by HostPoolGroup when the host pool is full.
