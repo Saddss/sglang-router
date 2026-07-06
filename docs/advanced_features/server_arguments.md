@@ -355,6 +355,8 @@ Please consult the documentation below and [server_args.py](https://github.com/s
 | --- | --- | --- | --- |
 | `--enable-hierarchical-cache` | Enable hierarchical cache | `False` | bool flag (set to enable) |
 | `--hicache-ratio` | The ratio of the size of host KV cache memory pool to the size of device pool. | `2.0` | Type: float |
+| `--kv-hicache-ratio` | The ratio of the size of the host KV cache memory pool to the size of the KV device pool. Defaults to `--hicache-ratio` if not set. | `None` | Type: float |
+| `--mamba-hicache-ratio` | The ratio of the size of the host Mamba cache memory pool to the size of the Mamba device pool. Defaults to `--hicache-ratio` if not set. | `None` | Type: float |
 | `--hicache-size` | The size of host KV cache memory pool in gigabytes, which will override the hicache_ratio if set. | `0` | Type: int |
 | `--hicache-write-policy` | The write policy of hierarchical cache. | `write_through` | `write_back`, `write_through`, `write_through_selective` |
 | `--hicache-io-backend` | The IO backend for KV cache transfer between CPU and GPU | `kernel` | `direct`, `kernel`, `kernel_ascend` |
