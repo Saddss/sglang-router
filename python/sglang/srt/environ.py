@@ -537,7 +537,10 @@ class Envs:
     # fine-grained opt switch reads False, keeping non-experimental paths byte-identical.
     SGLANG_EXPERIMENTAL_LORA_OPTI = EnvBool(False)
     # Quantize x to int8 in the dispatch operator
+    DEEP_NORMAL_MODE_USE_INT8_QUANT = EnvBool(False) # This argument is deprecated
+    SGLANG_NPU_ENABLE_PIECEWISE_CUDA_GRAPH = EnvBool(False)
     DEEP_NORMAL_MODE_USE_INT8_QUANT = EnvBool(False)  # This argument is deprecated
+    SGLANG_NPU_ENABLE_PIECEWISE_CUDA_GRAPH = EnvBool(False)  # prefill cuda graph on NPU 
     SGLANG_NPU_FUSED_MOE_MODE = EnvInt(1)
 
     # MTHREADS & MUSA
