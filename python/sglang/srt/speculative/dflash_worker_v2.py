@@ -117,6 +117,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.nccl_port = nccl_port
         self._target_worker = target_worker
         self.model_runner = target_worker.model_runner
+        # Mamba verify-commit eligibility (model-static; resolve once). Gate on mambaish_config
+        # too, not bare hasattr: HybridAttnBackend delegates into an inner MLA backend lacking it.
+        self._need_mamba_verify_commit = (
+            self.model_runner.mambaish_config is not None
+            and hasattr(
+                self.model_runner.attn_backend, "update_mamba_state_after_mtp_verify"
+            )
+        )
         self.page_size = server_args.page_size
         # Normalized in arg_groups.speculative_hook.handle_speculative_decoding.
         self.draft_window_size: Optional[int] = (
@@ -518,11 +526,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         req_pool_indices: torch.Tensor,
         start: torch.Tensor | None,
         lengths: torch.Tensor,
+        max_len: Optional[int] = None,
     ) -> torch.Tensor:
         lengths = lengths.to(torch.int64)
         if lengths.numel() == 0:
             return torch.empty((0,), dtype=torch.int64, device=self.device)
-        max_len = int(lengths.max().item())
+        if max_len is None:
+            # No caller bound: read the max back to the host (per-step GPU->CPU sync).
+            max_len = int(lengths.max().item())
         if max_len <= 0:
             return torch.empty((0,), dtype=torch.int64, device=self.device)
 
@@ -1099,9 +1110,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache per-step intermediate states. After acceptance, we need to commit the
         state corresponding to each request's last accepted step.
         """
-        attn_backend = self.target_worker.model_runner.attn_backend
-        if not hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
+        # Eligibility resolved once at init (pure-MLA targets have no state to commit).
+        if not self._need_mamba_verify_commit:
             return
+        attn_backend = self.target_worker.model_runner.attn_backend
 
         last_correct_step_indices = commit_lens.to(torch.int64) - 1
         mamba_steps_to_track = None
@@ -1434,6 +1446,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 req_pool_indices=batch.req_pool_indices,
                 start=suffix_start,
                 lengths=draft_prefix_lens,
+                # window + page_size upper-bounds the page-aligned compact length; the
+                # offset<lengths mask drops overshoot, so this avoids the per-step
+                # lengths.max().item() host sync.
+                max_len=self.draft_window_size + self.page_size,
             )
             assign_req_to_token_pool_func(
                 batch.req_pool_indices,
@@ -1530,10 +1546,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         batch.out_cache_loc = verify_out_cache_loc
         sampling_info = batch.sampling_info
 
-        need_mamba_verify_commit = hasattr(
-            self.target_worker.model_runner.attn_backend,
-            "update_mamba_state_after_mtp_verify",
-        )
+        need_mamba_verify_commit = self._need_mamba_verify_commit
         seq_lens_pre_verify = (
             batch.seq_lens.clone() if need_mamba_verify_commit else None
         )
