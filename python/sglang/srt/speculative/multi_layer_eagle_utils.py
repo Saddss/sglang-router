@@ -12,12 +12,28 @@
 # limitations under the License.
 # ==============================================================================
 
-from sglang.srt.speculative.triton_ops.multi_layer_eagle import (
-    rotate_input_ids_kernel,
-    rotate_input_ids_triton,
-)
+from sglang.srt.utils import is_cpu
+
+_is_cpu = is_cpu()
+
+# Device dispatch happens here (not inside the triton implementations):
+# `rotate_input_ids` resolves to the CPU C++ kernel or the Triton kernel once
+# at import time. Both mutate input_ids in place; callers ignore the return.
+if _is_cpu:
+    from sgl_kernel import rotate_input_ids_cpu as rotate_input_ids
+
+    rotate_input_ids_kernel = None
+    rotate_input_ids_triton = None
+else:
+    from sglang.srt.speculative.triton_ops.multi_layer_eagle import (
+        rotate_input_ids_kernel,
+        rotate_input_ids_triton,
+    )
+
+    rotate_input_ids = rotate_input_ids_triton
 
 __all__ = [
     "rotate_input_ids_kernel",
     "rotate_input_ids_triton",
+    "rotate_input_ids",
 ]
