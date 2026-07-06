@@ -158,11 +158,27 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # tc_piecewise) — one shape knob per phase.
         capture_tokens = model_runner.server_args.cuda_graph_config.prefill.bs
         assert capture_tokens is not None, "cuda_graph_config[prefill].bs is not set"
-        self.capture_num_tokens = sorted(capture_tokens)
-        self.max_num_tokens = (
-            max(self.capture_num_tokens) if self.capture_num_tokens else 8192
-        )
         self.max_bs = model_runner.req_to_token_pool.size
+        context_length = model_runner.model_config.context_len
+        # A capture bucket is represented as one or more requests. Limit its
+        # aggregate tokens to what the request pool can hold while keeping
+        # every dummy request within context_length.
+        max_capture_tokens = self.max_bs * context_length
+        self.capture_num_tokens = sorted(
+            num_tokens
+            for num_tokens in capture_tokens
+            if num_tokens <= max_capture_tokens
+        )
+        self.max_num_tokens = (
+            max(self.capture_num_tokens) if self.capture_num_tokens else 0
+        )
+        if self.max_num_tokens == 0:
+            logger.warning(
+                "Disable prefill CUDA graph capture because no configured "
+                "capture size fits context_length=%s and request-pool size=%s.",
+                context_length,
+                self.max_bs,
+            )
 
         self.capture_forward_mode = ForwardMode.EXTEND
         self.capture_hidden_mode = CaptureHiddenMode.NULL
@@ -571,28 +587,43 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         capture_prepare signature.
         """
         buffers = self.buffers
-        bs = 1
+        context_length = self.model_runner.model_config.context_len
+        # Build a dummy prefill batch with num_tokens aggregate tokens while
+        # keeping every synthetic request at or below context_length.
+        if num_tokens <= context_length:
+            capture_seq_lens = [num_tokens]
+        else:
+            capture_seq_lens = [
+                min(context_length, num_tokens - start)
+                for start in range(0, num_tokens, context_length)
+            ]
+        bs = len(capture_seq_lens)
+        assert bs <= self.max_bs, (
+            f"Capture batch needs {bs} request slots for {num_tokens} tokens, "
+            f"but the request pool has only {self.max_bs}."
+        )
+        capture_start_locs = [0]
+        for seq_len in capture_seq_lens[:-1]:
+            capture_start_locs.append(capture_start_locs[-1] + seq_len)
 
         with torch.device(self.device):
+            seq_lens = torch.tensor(capture_seq_lens, device=self.device)
             shape_inputs = {
                 "req_pool_indices": torch.arange(bs, device=self.device),
-                "seq_lens": torch.tensor([num_tokens], device=self.device),
-                "orig_seq_lens": torch.tensor([num_tokens], device=self.device),
-                "extend_seq_lens": torch.tensor([num_tokens], device=self.device),
-                "extend_prefix_lens": torch.tensor([0], device=self.device),
-                "extend_start_loc": torch.tensor([0], device=self.device),
+                "seq_lens": seq_lens,
+                "orig_seq_lens": seq_lens.clone(),
+                "extend_seq_lens": seq_lens.clone(),
+                "extend_prefix_lens": torch.zeros(
+                    bs, dtype=torch.int64, device=self.device
+                ),
+                "extend_start_loc": torch.tensor(
+                    capture_start_locs, device=self.device
+                ),
             }
         if self._prefill_static_buffers is not None:
             s = self._prefill_static_buffers
-            s["seq_lens"][:bs].fill_(num_tokens)
-            s["extend_seq_lens"][:bs].fill_(num_tokens)
-            s["extend_prefix_lens"][:bs].zero_()
-            s["extend_start_loc"][:bs].zero_()
-            s["req_pool_indices"][:bs].copy_(
-                torch.arange(bs, device=s["req_pool_indices"].device)
-            )
-            s["orig_seq_lens"][:bs].fill_(num_tokens)
             for name in _PREFILL_STATIC_FIELDS:
+                s[name][:bs].copy_(shape_inputs[name])
                 shape_inputs[name] = s[name][:bs]
 
         registry = self.buffer_registry
@@ -640,7 +671,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 seq_lens=shape_inputs["seq_lens"],
                 next_token_logits_buffer=self._next_token_logits_buffer(bs),
                 orig_seq_lens=shape_inputs["orig_seq_lens"],
-                seq_lens_cpu=torch.tensor([num_tokens], device="cpu"),
+                seq_lens_cpu=torch.tensor(capture_seq_lens, device="cpu"),
                 out_cache_loc=_slot("out_cache_loc"),
                 seq_lens_sum=num_tokens,
                 mamba_track_indices=(
@@ -664,9 +695,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 extend_seq_lens=shape_inputs["extend_seq_lens"],
                 extend_prefix_lens=shape_inputs["extend_prefix_lens"],
                 extend_start_loc=shape_inputs["extend_start_loc"],
-                extend_prefix_lens_cpu=torch.tensor([0], device="cpu"),
-                extend_seq_lens_cpu=torch.tensor([num_tokens], device="cpu"),
-                extend_logprob_start_lens_cpu=torch.tensor([num_tokens], device="cpu"),
+                extend_prefix_lens_cpu=torch.zeros(bs, dtype=torch.int64, device="cpu"),
+                extend_seq_lens_cpu=torch.tensor(capture_seq_lens, device="cpu"),
+                extend_logprob_start_lens_cpu=torch.tensor(
+                    capture_seq_lens, device="cpu"
+                ),
                 positions=_slot("positions"),
                 global_num_tokens_gpu=global_num_tokens_gpu,
                 global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob_gpu,
