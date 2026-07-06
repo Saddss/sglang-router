@@ -739,7 +739,16 @@ class _NormScaleShift(CustomOp):
         self, x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor
     ) -> torch.Tensor:
         normalized = self.norm(x)
-        modulated = fuse_scale_shift_kernel(normalized, scale, shift)
+        if x.is_cuda or x.is_xpu:
+            modulated = fuse_scale_shift_kernel(normalized, scale, shift)
+        else:
+            # fuse_scale_shift_kernel is the Triton impl on CUDA builds and
+            # asserts CUDA tensors; use the pure-PyTorch fallback for CPU.
+            from sglang.jit_kernel.diffusion.triton.torch_fallback import (
+                fuse_scale_shift_kernel_native,
+            )
+
+            modulated = fuse_scale_shift_kernel_native(normalized, scale, shift)
         return modulated.to(x.dtype)
 
     def forward_npu(
