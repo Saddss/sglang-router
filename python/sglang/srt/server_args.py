@@ -1100,10 +1100,6 @@ class ServerArgs:
         bool,
         "Enable streaming session mode and StreamingSession wrapper.",
     ] = False
-    enable_session_radix_cache: A[
-        bool,
-        "Hold per-session KV as ordinary evictable radix entries, tagged by session id and bulk-evicted on close. Requires --radix-eviction-policy priority.",
-    ] = False
 
     # -------------------------------------------------------------------------
     # Logging, metrics, and tracing
@@ -2033,6 +2029,15 @@ class ServerArgs:
         Optional[str],
         "A dictionary in JSON string format, or a string starting with a leading '@' and a config file in JSON/YAML/TOML format, containing extra configuration for the storage backend.",
     ] = None
+    # Ref-aware KV cache eviction (requires hierarchical cache)
+    enable_ref_aware_kv_buffer: A[
+        bool,
+        "Enable ref-aware KV cache eviction with two-tier priority.",
+    ] = False
+    high_priority_threshold: A[
+        int,
+        "Requests with priority >= this threshold are high-priority for ref-aware eviction. Need if --enable-priority-scheduling",
+    ] = 1
 
     # -------------------------------------------------------------------------
     # Hierarchical sparse attention
